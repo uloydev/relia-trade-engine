@@ -81,6 +81,28 @@ states the fact and the next action. Codes come from `docs/27`.
 | quantity | Quantity |
 | quantity_hint | {min} to {max}, step {step} |
 | estimated_margin | Estimated margin |
+| order_type | Order type |
+| order_type_market | Market |
+| order_type_limit | Limit |
+| order_type_stop | Stop |
+| order_type_stop_limit | Stop limit |
+| limit_price | Limit price |
+| stop_price | Stop price |
+| stop_price_disabled | Disabled for limit orders |
+| time_in_force | Time in force |
+| tif_gtc | GTC |
+| tif_day | Day |
+| tif_gtd | GTD |
+| gtd_expiry | GTD expiry |
+| gtd_expiry_disabled | Disabled for GTC and Day |
+| reference_price | Reference price |
+| stop_loss | Stop loss |
+| take_profit | Take profit |
+| sl_hint_buy | Optional. Below reference. |
+| sl_hint_sell | Optional. Above reference. |
+| tp_hint_buy | Optional. Above reference. |
+| tp_hint_sell | Optional. Below reference. |
+| pending_note | Pending orders reserve no margin until fill. Trigger fills recheck free margin. |
 | submit_buy | Buy {qty} {symbol} |
 | submit_sell | Sell {qty} {symbol} |
 | submitting | Placing order. |
@@ -122,7 +144,34 @@ states the fact and the next action. Codes come from `docs/27`.
 | state_expired | Expired |
 | state_accepted | Accepted |
 | state_partially_filled | Partially filled |
+| state_pending | Pending |
+| triggered | Triggered |
+| modify | Modify |
+| cancel | Cancel |
+| state_active | Active |
+| type_stop_loss | Stop loss |
+| type_take_profit | Take profit |
+| position_reduced | Position reduced. Realized P/L {pnl}. |
 | order_filled | Order filled: {qty} {symbol} at {price}. |
+| order_pending | Order pending: {qty} {symbol} {type}. |
+| order_modified | Order modified: {qty} {symbol} at {price}. |
+| order_cancelled | Order cancelled: pending {symbol} order {order_id}. |
+
+## Modify and cancel pending orders
+
+| Key | Text |
+| --- | --- |
+| modify_title | Modify {symbol} order |
+| modify_body | Order {order_id} is pending. Changes apply to the resting order. |
+| modify_stop_rule | Triggered Stop limit orders keep their stop price. Limit price, quantity, time in force and expiry can change. |
+| save_changes | Save changes |
+| cancel_order_question | Cancel {symbol} order? |
+| cancel_order_body | Cancel pending {side} {order_type} order {order_id} for {qty} {symbol}? This removes it from the order book. |
+| keep_order | Keep order |
+| cancel_order | Cancel order |
+| qty_to_close | Quantity to close |
+| close_qty_help | {qty} lots open. Enter a smaller quantity for a partial close. |
+| cancel_active_body | Cancel active {side} {type} order {order_id} for {qty} {symbol}? This removes it from the order book. |
 
 ## Authentication
 
@@ -152,6 +201,16 @@ states the fact and the next action. Codes come from `docs/27`.
 | RATE_LIMITED | Too many requests. Try again in {seconds}s. |
 | DUPLICATE_ORDER_ID | This order was already submitted. |
 | ORDER_NOT_FOUND | Order not found. Refresh the list. |
+| ORDER_TOO_CLOSE | Price is too close to the current market. Code ORDER_TOO_CLOSE. |
+| ORDER_FROZEN | Order is within the freeze level and cannot be changed. Code ORDER_FROZEN. |
+| ORDER_NOT_CANCELLABLE | Order is already filled and cannot be cancelled. Code ORDER_NOT_CANCELLABLE. |
+| INVALID_ARGUMENT | Check the order fields and try again. Code INVALID_ARGUMENT. |
+| invalid_sl_buy | Stop loss must be below reference price. |
+| invalid_tp_buy | Take profit must be above reference price. |
+| invalid_sl_sell | Stop loss must be above reference price. |
+| invalid_tp_sell | Take profit must be below reference price. |
+| close_qty_required | Enter a quantity to close. |
+| close_qty_exceeds | Quantity cannot exceed the position size. |
 | POSITION_NOT_FOUND | Position not found. Refresh the list. |
 | INTERNAL | Order rejected. Code INTERNAL. Request id {request_id}. |
 | UNAVAILABLE | Service unavailable. Try again. |

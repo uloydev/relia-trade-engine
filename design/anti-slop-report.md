@@ -1,6 +1,6 @@
 # Anti-slop review report
 
-Scope: Penpot file `Relia Web Trader v1` and `design/exports/v1/*.png`. Result: PASS.
+Scope: Penpot file `Relia Web Trader v1` and `design/exports/v1/*.png`, including the Bit 11 pending delta boards. Result: PASS.
 
 | Rule | Result | Evidence |
 | --- | --- | --- |

@@ -17,7 +17,7 @@ contract, and `docs/32` process gates G1 to G5.
 | --- | --- |
 | `00 Tokens` | `core`, `theme-light`, `theme-dark`, `component` token sets |
 | `01 Components` | `components.sheet` (8 core controls) and `components.states` (panels, banners, dialog, table row, disabled and focus) |
-| `10 Screens` | `screens.console.light` (1440), `screens.sign-in` (1440), `screens.dialog.close` (1440) |
+| `10 Screens` | `screens.console.light` (1440), `screens.sign-in` (1440), `screens.dialog.close` (1440), `screens.pending-delta.light` (1440), `screens.pending-delta.dark` (1440), `screens.sltp-delta.light` (1440), `screens.sltp-delta.dark` (1440) |
 | `20 Mobile` | `screens.mobile.light` (390), `screens.mobile.360` (360), `responsive.breakpoints` (1024 and 768 redlines) |
 | `30 States` | `states.console` (stale, disconnected, rejected, empty, loading, load error), `states.extended` (submitting, invalid quantity, filled, close result, invalid credentials, expired session) |
 | `40 Prototype` | `prototype.index`, `annotations.accessibility` |
@@ -40,6 +40,8 @@ All exports live in `design/exports/v1/`.
 | `responsive-breakpoints-light.png`, `responsive-breakpoints-dark.png` | `responsive.breakpoints` |
 | `prototype-index-light.png` | `prototype.index` |
 | `accessibility-light.png` | `annotations.accessibility` |
+| `pending-delta-light.png`, `pending-delta-dark.png` | `screens.pending-delta.light`, `screens.pending-delta.dark` (Bit 11 delta) |
+| `sltp-delta-light.png`, `sltp-delta-dark.png` | `screens.sltp-delta.light`, `screens.sltp-delta.dark` (Bit 12 delta) |
 
 ## 3. Token map to CSS variables
 
@@ -175,3 +177,22 @@ states:
 
 None. Changes after this handoff go through a change request and a new review, per `docs/32`
 section 13.
+
+
+## 10. Bit 11 pending orders design delta
+
+Reviewed in Penpot on `10 Screens` and exported as `design/exports/v1/pending-delta-light.png`
+and `design/exports/v1/pending-delta-dark.png`.
+
+- Order ticket adds order type (Market, Limit, Stop, Stop limit), limit price, stop price, time in
+  force (GTC, Day, GTD), GTD expiry, reference price, and the pending margin note. Disabled fields
+  stay visible with text reasons.
+- Orders table adds type, limit and stop prices, TIF and expiry, Pending and Triggered states, and
+  Modify and Cancel text actions on pending rows.
+- Modify panel reuses the ticket field layout and confirms the pending order id. Triggered Stop
+  limit orders keep the stop price; limit price, quantity, TIF and expiry may change.
+- Confirmation and error states name the cancel action, modified and cancelled confirmations, and
+  stable codes `NO_MONEY`, `ORDER_TOO_CLOSE`, `ORDER_FROZEN`, `ORDER_NOT_CANCELLABLE`,
+  `VOLUME_STEP`, and `INVALID_ARGUMENT`.
+- Light and dark boards use the same token palette and 44 px controls. Copy additions are in
+  `design/copy.md`; accessibility notes are in `design/accessibility.md`.

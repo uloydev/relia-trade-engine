@@ -97,3 +97,52 @@ Interactive links live on source shapes:
 - `screens.console.light`: sign out goes to `screens.sign-in`; each Close opens
   `screens.dialog.close` as an overlay.
 - `screens.dialog.close`: cancel and confirm close the overlay.
+
+
+## 5. Pending order management (Bit 11)
+
+```mermaid
+flowchart LR
+  A[Choose Limit, Stop, Stop limit] --> B[Enter quantity, prices, TIF]
+  B --> C{Valid fields?}
+  C -->|no| D[Inline field error, submit disabled]
+  C -->|yes| E{Marketable now?}
+  E -->|yes| F[Fill at side quote, update order and position]
+  E -->|no| G[Order Pending with TIF expiry]
+  G --> H[Modify pending order]
+  G --> I[Cancel pending order]
+  I --> J[Confirmation dialog]
+  J -->|cancel| G
+  J -->|confirm| K[Order Cancelled]
+  H --> L{Accepted?}
+  L -->|no| M[Show code ORDER_TOO_CLOSE or ORDER_FROZEN]
+  L -->|yes| N[Re-evaluate trigger and fill]
+  N --> O[Order Modified, Pending or Filled]
+```
+
+Penpot delta: `screens.pending-delta.light` and `screens.pending-delta.dark` on `10 Screens`.
+Ticket fields, pending order row, modify panel, cancel confirmation, and error states are drawn
+in both themes. Pending trigger, expiry, modify, and cancel behavior is backend driven; the
+client sends commands with Idempotency-Key and re-renders from server state.
+
+
+## 6. Protection and partial close (Bit 12)
+
+```mermaid
+flowchart LR
+  A[Place market or pending order] --> B[Optional SL and TP validated by side]
+  B --> C[Entry fills]
+  C --> D[Create active Stop loss and Take profit protective orders]
+  D --> E{Quote crosses SL or TP}
+  E --> F[Protective fills at side quote reduce-only]
+  F --> G[Sibling cancelled by OCO]
+  E --> H[Cancel one protective]
+  H --> G
+  G --> I[Position stays open without protection or closes]
+  D --> J[Partial close from Positions]
+  J --> K[Shape protective quantity to remaining position]
+  K --> L[Remaining position keeps SL and TP]
+  L --> M[Full close cancels active protection]
+```
+
+Penpot delta: `screens.sltp-delta.light` and `screens.sltp-delta.dark`.

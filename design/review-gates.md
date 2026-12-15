@@ -71,3 +71,27 @@ Result: PASS.
   the design gate.
 - Engineering must verify implementation budgets in `docs/30` A9 (bundle, frame budget, console
   errors, Playwright suite) during Bit 10.
+
+
+## Bit 11 design delta review
+
+Result: PASS for the pending orders delta.
+
+- Penpot `10 Screens` adds `screens.pending-delta.light` and `screens.pending-delta.dark`.
+- Exports: `design/exports/v1/pending-delta-light.png` and `pending-delta-dark.png`.
+- Reviewed: ticket pending fields, pending and triggered order rows, modify panel, cancel
+  confirmation, success and error states (`NO_MONEY`, `ORDER_TOO_CLOSE`, `ORDER_FROZEN`,
+  `ORDER_NOT_CANCELLABLE`, `VOLUME_STEP`) in both themes.
+- Accessibility annotations and copy mapping updated in `design/accessibility.md`,
+  `design/flows.md`, and `design/copy.md`.
+
+
+## Bit 12 design delta review
+
+Result: PASS for SL/TP, OCO protection, and partial close.
+
+- Penpot `10 Screens` adds `screens.sltp-delta.light` and `screens.sltp-delta.dark`.
+- Exports: `design/exports/v1/sltp-delta-light.png` and `sltp-delta-dark.png`.
+- Reviewed: optional SL/TP ticket fields, protection validation errors, positions protection
+  columns, active protective rows with Cancel confirmation, partial close quantity dialog, and
+  reduced/closed confirmation states in both themes.

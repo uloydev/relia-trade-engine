@@ -101,3 +101,33 @@ Focus ring: 2 px accent outline with 2 px offset. Never `outline: none`.
 | Console | none | top bar, watchlist, ticket, positions, orders | none |
 | Close dialog | Cancel | Cancel, Confirm | closes, focus returns to Close |
 | Mobile | Trade tab | top bar, account strip, active panel, tabs | none |
+
+
+## 8. Pending order delta (Bit 11)
+
+- Ticket adds labelled controls for Order type, Limit price, Stop price, Time in force, and GTD
+  expiry. Disabled price and expiry inputs keep visible text reasons and stay out of the tab
+  order. Order type and TIF segments are text controls at least 44 px high.
+- Pending rows expose type, prices, TIF or expiry, Pending or Triggered state, and text actions
+  Modify and Cancel. Actions have accessible names with symbol and order id.
+- Modify panel has default focus on Quantity, confirms the pending order id, and returns focus to
+  the Modify trigger on close. Escape and Cancel close without changing the order.
+- Cancel confirmation names the symbol, side, type, quantity, and order id. Default focus is Keep
+  order. Escape closes with no change.
+- Modified, cancelled, filled, rejected, expired, and triggered outcomes are announced in the
+  existing polite live region. `ORDER_TOO_CLOSE`, `ORDER_FROZEN`, `ORDER_NOT_CANCELLABLE`,
+  `NO_MONEY`, and `VOLUME_STEP` errors remain text codes plus plain messages, never color-only.
+- Both themes use the same semantic token pairs recorded in section 6. No new contrast pairs.
+
+
+## 9. SL/TP and partial close delta (Bit 12)
+
+- Stop loss and Take profit inputs are labelled, optional, side-aware text fields with plain error
+  text and no color-only indicators. Errors remain associated with `aria-describedby`.
+- Positions stop loss and take profit cells use data labels on mobile cards and `--` when
+  unprotected. The Close dialog adds a labelled Quantity to close input with default focus
+  behaviour unchanged and explicit over-quantity and empty errors.
+- Active protective rows keep Modify hidden, expose Cancel, and Cancel confirmation names the
+  active order and OCO consequence. Result messages announce `Position reduced.` or
+  `Position closed.` in the polite live region.
+- Both themes reuse the existing semantic token palette; no new contrast pairs.
