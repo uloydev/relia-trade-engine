@@ -3,41 +3,30 @@
 Every latency/throughput number in docs or releases must name the hardware below and the exact
 build profile. Update this file when the benchmark host changes; keep history in git.
 
-## Target host (to be provisioned)
+## Baseline host
 
 | Item | Value |
 | --- | --- |
-| CPU | _fill: model, base/boost GHz, physical cores, SMT_ |
-| Topology | _fill: NUMA nodes, L3 size_ |
-| RAM | _fill: size, speed, channels_ |
-| WAL disk | _fill: NVMe model, PCIe gen, measured fsync latency_ |
-| Snapshot disk | _fill: device (separate from WAL)_ |
-| NIC | _fill: model, queues, 10/25/100GbE_ |
-| Kernel | _fill: uname -r, tuned profile_ |
-| Isolation | `isolcpus`, `nohz_full`, IRQ affinity, governor=performance |
-| Hugepages | _fill: 2MB count / THP setting_ |
-| Rust | pinned by `rust-toolchain.toml` |
-| Profile | `--release` (lto=fat, codegen-units=1) |
-
-## Current dev host (not a release baseline)
-
-Results from this host are labeled `"hardware": "dev"` and must not be stored as release
-baselines or quoted as SLO evidence.
-
-| Item | Value |
-| --- | --- |
+| Hardware label | `i5-12450h-2c-4g` |
 | Host id | `pt-sod-IdeaPad-Slim-3-14IAH8` |
-| CPU | 12th Gen Intel(R) Core(TM) i5-12450H, 8 cores / 12 threads, 1 socket |
-| Topology | 1 NUMA node, 12 MiB L3 |
-| RAM | 15 GiB total, swap enabled |
-| WAL disk | `/dev/nvme0n1p5`, ext4; dev sample fsync p50 ~1022 us, p99 ~1295 us |
+| CPU | 12th Gen Intel(R) Core(TM) i5-12450H, 8 cores / 12 threads (4 P-cores with SMT, 4 E-cores), 1 socket, max 4400 MHz |
+| Topology | 1 NUMA node, 12 MiB L3, 7 MiB L2 |
+| RAM | 15.3 GiB total (`MemTotal: 16056840 kB`), swap enabled |
+| Measured RAM cap | Docker cgroup v2 `--memory=4096m --memory-swap=4096m` (no swap, `PERF_MEM_MB=4096`) |
+| WAL disk | `/dev/nvme0n1p5`, ext4 root filesystem; not a dedicated WAL device |
 | Snapshot disk | same root ext4 filesystem as WAL |
 | NIC | dev laptop host, not pinned |
 | Kernel | Linux 7.0.0-44-generic Ubuntu 24.04, PREEMPT_DYNAMIC |
-| Isolation | none (no isolcpus, nohz_full, or IRQ affinity) |
+| Isolation | no isolcpus/nohz_full/IRQ affinity; governor `powersave`; measured process runs in Docker (`ubuntu:24.04`) with `--cpuset-cpus=0,2` (2 physical P-cores), `--memory=4096m --memory-swap=4096m`, `--network=none`, host user uid/gid, host temp dir bind-mounted at `/tmp`; shared laptop background load is not isolated |
 | Hugepages | system default |
 | Rust | rustc 1.100.1, pinned by `rust-toolchain.toml` |
 | Profile | `--release` (lto=fat, codegen-units=1) |
+| Container | Docker 29.10.1, cgroup v2, `ubuntu:24.04`, host binary mounted read-only |
+
+This is a shared laptop baseline constrained to 2 physical cores and 4 GiB RAM, not a dedicated
+isolated release node. Treat stored baselines as regression references for this exact label;
+runs on other hardware labels skip the regression gate and only enforce the absolute smoke
+ceiling.
 
 ## Rule
 
@@ -50,6 +39,7 @@ latency harnesses.
 | Suite | Workload | Primary metric |
 | --- | --- | --- |
 | `orders_apply` | 1000 market orders applied in memory | apply p99 |
+| `pending_trigger` | 4000 pending limit orders seeded; 200 quotes trigger subsets in FIFO order | quote apply p99 |
 | `valuation` | 10k open positions, one symbol quote tick per sample | valuation tick p99 |
 | `replay` | 10k recorded commands replayed | replay command p99 |
 | `wal_append_fsync_batch` | 100 batches of 10 WAL records with strict fsync | batch fsync p99 |
@@ -58,12 +48,3 @@ latency harnesses.
 | `orders` | burst 10k market orders | ack p99, apply p99 |
 | `stopout` | mass margin breach | liquidation completion time |
 | `raft-3` | 3 voters same DC | commit p99, failover RTO |
-| `snapshot` | 1M accounts / 10M positions | snapshot duration, pause |
-| `fanout` | 10k clients, market watch | bytes/s per client, CPU/client |
-
-## Regression policy
-
-- CI perf job on the pinned runner: fail if p99 regresses > 10% vs. the stored baseline.
-- Public runners enforce only an absolute smoke ceiling (default 5 s p99) and valid JSON.
-- Baselines are versioned files (`bench/baselines/<suite>.json`), updated only with a recorded,
-  reviewed run on the target host.

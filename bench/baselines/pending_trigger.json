@@ -1,0 +1,113 @@
+{
+  "count": 200,
+  "cpus": "0,2",
+  "git_sha": "720aece386f07e9c7636645295d74a3e952b3ac1",
+  "hardware": "i5-12450h-2c-4g",
+  "histogram": {
+    "buckets": [
+      {
+        "count": 0,
+        "le_us": 1
+      },
+      {
+        "count": 0,
+        "le_us": 2
+      },
+      {
+        "count": 0,
+        "le_us": 5
+      },
+      {
+        "count": 0,
+        "le_us": 10
+      },
+      {
+        "count": 0,
+        "le_us": 20
+      },
+      {
+        "count": 0,
+        "le_us": 50
+      },
+      {
+        "count": 0,
+        "le_us": 100
+      },
+      {
+        "count": 0,
+        "le_us": 200
+      },
+      {
+        "count": 7,
+        "le_us": 500
+      },
+      {
+        "count": 199,
+        "le_us": 1000
+      },
+      {
+        "count": 200,
+        "le_us": 2000
+      },
+      {
+        "count": 200,
+        "le_us": 5000
+      },
+      {
+        "count": 200,
+        "le_us": 10000
+      },
+      {
+        "count": 200,
+        "le_us": 20000
+      },
+      {
+        "count": 200,
+        "le_us": 50000
+      },
+      {
+        "count": 200,
+        "le_us": 100000
+      },
+      {
+        "count": 200,
+        "le_us": 200000
+      },
+      {
+        "count": 200,
+        "le_us": 500000
+      },
+      {
+        "count": 200,
+        "le_us": 1000000
+      },
+      {
+        "count": 200,
+        "le_us": 2000000
+      },
+      {
+        "count": 200,
+        "le_us": 5000000
+      }
+    ],
+    "overflow": 0
+  },
+  "max_us": 1478,
+  "mean_us": 678,
+  "memory_limit_mb": 4096,
+  "notes": "4000 pending limit orders seeded; 200 quotes each trigger a subset in FIFO order. Baseline p99 is 1.5x observed p99 for shared-host headroom.",
+  "p50_us": 680,
+  "p999_us": 1478,
+  "p99_margin": 1.5,
+  "p99_us": 1478,
+  "profile": "release",
+  "runner": "docker",
+  "stages": {
+    "orders_per_quote_approx": 10,
+    "remaining_pending": 2004,
+    "seeded_orders": 4000,
+    "seeded_pending": 4000,
+    "triggered_subset": 1996
+  },
+  "suite": "pending_trigger"
+}

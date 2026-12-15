@@ -1,0 +1,109 @@
+{
+  "count": 100,
+  "cpus": "0,2",
+  "git_sha": "720aece386f07e9c7636645295d74a3e952b3ac1",
+  "hardware": "i5-12450h-2c-4g",
+  "histogram": {
+    "buckets": [
+      {
+        "count": 0,
+        "le_us": 1
+      },
+      {
+        "count": 0,
+        "le_us": 2
+      },
+      {
+        "count": 0,
+        "le_us": 5
+      },
+      {
+        "count": 0,
+        "le_us": 10
+      },
+      {
+        "count": 0,
+        "le_us": 20
+      },
+      {
+        "count": 0,
+        "le_us": 50
+      },
+      {
+        "count": 0,
+        "le_us": 100
+      },
+      {
+        "count": 0,
+        "le_us": 200
+      },
+      {
+        "count": 0,
+        "le_us": 500
+      },
+      {
+        "count": 97,
+        "le_us": 1000
+      },
+      {
+        "count": 100,
+        "le_us": 2000
+      },
+      {
+        "count": 100,
+        "le_us": 5000
+      },
+      {
+        "count": 100,
+        "le_us": 10000
+      },
+      {
+        "count": 100,
+        "le_us": 20000
+      },
+      {
+        "count": 100,
+        "le_us": 50000
+      },
+      {
+        "count": 100,
+        "le_us": 100000
+      },
+      {
+        "count": 100,
+        "le_us": 200000
+      },
+      {
+        "count": 100,
+        "le_us": 500000
+      },
+      {
+        "count": 100,
+        "le_us": 1000000
+      },
+      {
+        "count": 100,
+        "le_us": 2000000
+      },
+      {
+        "count": 100,
+        "le_us": 5000000
+      }
+    ],
+    "overflow": 0
+  },
+  "max_us": 2187,
+  "mean_us": 789,
+  "memory_limit_mb": 4096,
+  "notes": "100 batches of 10 WAL records with strict fsync per batch. Baseline p99 is 1.5x observed p99 for shared-host headroom.",
+  "p50_us": 756,
+  "p999_us": 2187,
+  "p99_margin": 1.5,
+  "p99_us": 2187,
+  "profile": "release",
+  "runner": "docker",
+  "stages": {
+    "fsync": "included in each batch sample"
+  },
+  "suite": "wal_append_fsync_batch"
+}

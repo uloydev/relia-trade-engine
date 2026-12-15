@@ -96,6 +96,11 @@ jobs:
     name: pinned perf baseline comparison
     if: github.event_name == 'workflow_dispatch' && inputs.run_perf_baseline == true
     runs-on: [self-hosted, linux, x64, perf]
+    env:
+      PERF_HARDWARE: i5-12450h-2c-4g
+      PERF_CPUS: "0,2"
+      PERF_MEM_MB: "4096"
+      PERF_RUNNER: docker
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
