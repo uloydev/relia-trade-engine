@@ -1,0 +1,34 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  FUZZ_MAX_TIME: "60"
+
+jobs:
+  fuzz-smoke:
+    name: scheduled time-boxed AFL smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install C build tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential
+      - name: Install cargo-afl
+        run: cargo install cargo-afl --locked
+      - name: Run time-boxed AFL targets
+        run: ./scripts/fuzz-smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fuzz-findings
+          path: fuzz/out
+          if-no-files-found: ignore
+          retention-days: 7

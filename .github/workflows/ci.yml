@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_perf_baseline:
+        description: Run pinned perf baseline comparison
+        type: boolean
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  rust:
+    name: fmt / clippy / test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Invariants (no f64, no I/O in core, clean copy)
+        run: |
+          ./scripts/check-invariants.sh
+          ./scripts/check-ui-copy.py
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace --all-targets
+
+  deny:
+    name: dependency policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  perf:
+    name: perf smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Run release perf smoke
+        run: ./scripts/perf-smoke.sh > perf-report.json
+      - name: Enforce smoke budget and valid JSON
+        run: python3 scripts/perf-compare.py perf-report.json --ceiling-us 5000000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: perf-report
+          path: perf-report.json
+          retention-days: 14
+
+  web:
+    name: web build and smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build node for smoke
+        run: cargo build -p relia-node
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install web dependencies
+        run: npm ci
+        working-directory: web
+      - name: Build web bundle
+        run: npm run build
+        working-directory: web
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+        working-directory: web
+      - name: Playwright smoke
+        run: npm run test:smoke
+        working-directory: web
+
+  perf-baseline:
+    name: pinned perf baseline comparison
+    if: github.event_name == 'workflow_dispatch' && inputs.run_perf_baseline == true
+    runs-on: [self-hosted, linux, x64, perf]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Run release perf smoke on pinned host
+        run: ./scripts/perf-smoke.sh > perf-report.json
+      - name: Compare against stored baselines
+        run: python3 scripts/perf-compare.py perf-report.json --threshold 0.10
+      - uses: actions/upload-artifact@v4
+        with:
+          name: perf-report-pinned
+          path: perf-report.json
+          retention-days: 30
