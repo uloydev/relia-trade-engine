@@ -143,6 +143,30 @@ fields. Never `gettimeofday` per tick.
 **Batching rule:** batch *commands*, never reorder them. One fsync for N commands, applied in
 `Seq` order.
 
+**Current MVP write path (implemented):**
+
+- `NodeService` has a bounded writer queue (`mpsc` capacity 1024) and one writer task. It drains
+  all queued commands up to 64 commands / 256 KiB with no artificial delay, submits one Raft
+  `client_write`, and fans responses back in batch order. Single commands keep the v1
+  `LogCommand` payload; batches use the v2 `LogBatch` payload. Quote ticks enqueue all six symbol
+  `RecordQuote` commands as one group so they share one commit/fsync.
+- Strict durability is unchanged: ack only after WAL `sync_all` and Raft commit.
+  `wal.meta` uses two fixed slots with pwrite + one `fsync` instead of temp-file/rename/dir-sync.
+- State-machine apply mutates state in place; reads use `CoreStateMachine::with_state` closures,
+  `snapshot_view()` clones on demand, and `client_order_id` uniqueness uses the schema-v4
+  `State.client_orders` index rather than scanning all orders.
+- Metrics gauges refresh on scrape (`NodeService::metrics`) instead of `on_apply`. Write-path
+  metrics: `raft_batch_flushes_total`, `raft_batch_commands_total`, `command_queue_depth`,
+  `meta_writes_total`, `save_committed_calls_total`.
+- WAL appends use pwrite at the tracked offset, reuse a scratch encoding buffer, reserve vectors,
+  and best-effort `fallocate(FALLOC_FL_KEEP_SIZE)` extent preallocation while keeping `sync_all`.
+  `MetaStore` caches the next slot/sequence (no read syscalls per write) and skips unchanged
+  vote/committed/purged metadata writes.
+- Quote valuation uses the schema-v5 `position_holders` index instead of scanning all accounts,
+  and risk/challenge evaluation borrows account fields instead of cloning full accounts.
+- Idempotency records store a 32-byte BLAKE3 fingerprint of the canonical postcard command instead
+  of cloning the full command; conflict/replay semantics are unchanged.
+
 ---
 
 ## 7. Risk / valuation hot loop

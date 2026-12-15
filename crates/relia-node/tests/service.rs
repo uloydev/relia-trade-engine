@@ -6,12 +6,12 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
 use relia_api::{
-    Backend, ChallengeRulesRequest, ClosePositionRequest, LoginRequest, PlaceOrderRequest, Session,
-    StartChallengeRequest,
+    Backend, ChallengeRulesRequest, ClosePositionRequest, DepositRequest, LoginRequest,
+    PlaceOrderRequest, Session, StartChallengeRequest,
 };
 use relia_core::{apply_command, Clock, CommandEnvelope, State};
 use relia_node::{DemoSeed, NodeConfig, NodeError, NodeService};
-use relia_store::{LogCommand, RecordType, Wal, WalEntry};
+use relia_store::{LogCommand, LogPayload, RecordType, Wal, WalEntry};
 use relia_testkit::{apply_stream, state_hash, Step};
 use relia_types::{AccountId, ErrorCode, Seq, Timestamp};
 use serde_json::{json, Value};
@@ -58,6 +58,53 @@ async fn login(service: &NodeService) -> Session {
         .await
         .unwrap();
     service.authenticate(&response.token).await.unwrap()
+}
+
+fn replay_wal_commands(wal: &Wal) -> State {
+    let mut state = State::new(relia_types::ShardId::new(0));
+    for spec in relia_node::demo_symbols() {
+        state.add_symbol(spec);
+    }
+    for entry in wal.entries() {
+        if entry.record_type != RecordType::Command {
+            continue;
+        }
+        match LogPayload::decode(&entry.payload).unwrap() {
+            LogPayload::V1(record) => {
+                apply_command(
+                    &mut state,
+                    &record.command,
+                    Timestamp::from_micros(record.ts_micros),
+                    entry.term,
+                );
+            }
+            LogPayload::V2(batch) => {
+                for item in batch.items {
+                    apply_command(
+                        &mut state,
+                        &item.command,
+                        Timestamp::from_micros(item.ts_micros),
+                        entry.term,
+                    );
+                }
+            }
+        }
+    }
+    state
+}
+
+fn metric_value(metrics: &str, name: &str) -> u64 {
+    metrics
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            if parts.next()? == name {
+                parts.next()?.parse().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
 }
 
 #[tokio::test]
@@ -486,23 +533,8 @@ async fn openraft_single_voter_runtime_state_restart_and_no_remote_calls() {
         .await
         .unwrap();
     let before = state_hash(&service.state_snapshot());
-    let mut direct = State::new(relia_types::ShardId::new(0));
-    for spec in relia_node::demo_symbols() {
-        direct.add_symbol(spec);
-    }
     let wal = Wal::open(dir.path().join("wal.log"), 0).unwrap();
-    for entry in wal.entries() {
-        if entry.record_type != RecordType::Command {
-            continue;
-        }
-        let record = LogCommand::decode(&entry.payload).unwrap();
-        apply_command(
-            &mut direct,
-            &record.command,
-            Timestamp::from_micros(record.ts_micros),
-            entry.term,
-        );
-    }
+    let direct = replay_wal_commands(&wal);
     assert_eq!(state_hash(&direct), before);
     assert_eq!(service.leader(), Some(1));
     assert_eq!(service.remote_rpc_calls(), 0);
@@ -893,4 +925,145 @@ async fn legacy_wal_fails_with_clear_migration_error_and_payload_replays_same_ha
         }
         other => panic!("expected clear legacy WAL error, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn concurrent_deposits_batch_and_replay_identically() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TestClock::at(1_000_000_000));
+    let service = open(dir.path(), clock).await;
+    let session = login(&service).await;
+    let account_id = session.account_ids[0];
+    let count = 1_100u64;
+    let mut tasks = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let service = service.clone();
+        let session = session.clone();
+        tasks.push(tokio::spawn(async move {
+            service
+                .deposit(
+                    &session,
+                    account_id,
+                    DepositRequest {
+                        amount: "1.00".into(),
+                        currency: Some("USD".into()),
+                        reference: Some("batch".into()),
+                    },
+                    &format!("batch-deposit-{index}"),
+                )
+                .await
+        }));
+    }
+    for task in tasks {
+        let account = task.await.unwrap().unwrap();
+        assert_eq!(account.currency, "USD");
+    }
+    let snapshot = service.state_snapshot();
+    assert_eq!(
+        snapshot.accounts[&account_id].balance.to_string(),
+        "101100.00"
+    );
+    let before = state_hash(&snapshot);
+    let metrics = service.metrics().await;
+    assert!(metric_value(&metrics, "raft_batch_commands_total") >= count);
+    assert!(metric_value(&metrics, "raft_batch_flushes_total") > 0);
+    assert_eq!(metric_value(&metrics, "command_queue_depth"), 0);
+    drop(service);
+    let wal = Wal::open(dir.path().join("wal.log"), 0).unwrap();
+    let replayed = replay_wal_commands(&wal);
+    assert_eq!(state_hash(&replayed), before);
+}
+
+#[tokio::test]
+async fn concurrent_duplicate_idempotency_keys_are_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TestClock::at(1_000_000_000));
+    let service = open(dir.path(), clock).await;
+    let session = login(&service).await;
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        let service = service.clone();
+        let session = session.clone();
+        tasks.push(tokio::spawn(async move {
+            service
+                .place_order(
+                    &session,
+                    PlaceOrderRequest {
+                        symbol: "EURUSD".into(),
+                        side: "buy".into(),
+                        qty: "1.00".into(),
+                        order_type: "market".into(),
+                        limit_price: None,
+                        stop_price: None,
+                        time_in_force: None,
+                        expires_at_micros: None,
+                        sl: None,
+                        tp: None,
+                    },
+                    "concurrent-duplicate-key",
+                )
+                .await
+        }));
+    }
+    let mut order_ids = Vec::new();
+    for task in tasks {
+        let result = task.await.unwrap().unwrap();
+        order_ids.push(result.order.order_id);
+    }
+    assert!(order_ids.iter().all(|id| *id == order_ids[0]));
+    let snapshot = service.state_snapshot();
+    assert_eq!(snapshot.orders.len(), 1);
+    let before = state_hash(&snapshot);
+    drop(service);
+    let wal = Wal::open(dir.path().join("wal.log"), 0).unwrap();
+    let replayed = replay_wal_commands(&wal);
+    assert_eq!(state_hash(&replayed), before);
+}
+
+#[tokio::test]
+async fn batched_quote_tick_writes_single_v2_wal_frame_and_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TestClock::at(1_000_000_000));
+    let service = open(dir.path(), clock).await;
+    let before = service.metrics().await;
+    let calls_before = metric_value(&before, "save_committed_calls_total");
+    let writes_before = metric_value(&before, "meta_writes_total");
+    service.tick_quotes(true).await.unwrap();
+    let metrics = service.metrics().await;
+    assert_eq!(
+        metric_value(&metrics, "save_committed_calls_total") - calls_before,
+        1
+    );
+    assert_eq!(
+        metric_value(&metrics, "meta_writes_total") - writes_before,
+        1
+    );
+    assert_eq!(metric_value(&metrics, "raft_batch_flushes_total"), 1);
+    assert_eq!(metric_value(&metrics, "raft_batch_commands_total"), 6);
+    assert_eq!(metric_value(&metrics, "command_queue_depth"), 0);
+    assert_eq!(metric_value(&metrics, "ticks_ingested_total"), 6);
+    assert_eq!(
+        service.state_snapshot().quotes[&relia_types::SymbolId::new(1001)].quote_seq,
+        2
+    );
+    let before = state_hash(&service.state_snapshot());
+    drop(service);
+    let wal = Wal::open(dir.path().join("wal.log"), 0).unwrap();
+    let v2_frames: Vec<_> = wal
+        .entries()
+        .iter()
+        .filter(|entry| entry.record_type == RecordType::Command)
+        .filter_map(|entry| match LogPayload::decode(&entry.payload).ok()? {
+            LogPayload::V2(batch) => Some(batch),
+            LogPayload::V1(_) => None,
+        })
+        .collect();
+    assert_eq!(v2_frames.len(), 1);
+    assert_eq!(v2_frames[0].items.len(), 6);
+    assert!(v2_frames[0].items.iter().all(|item| matches!(
+        item.command.payload,
+        relia_core::Command::RecordQuote { .. }
+    )));
+    let replayed = replay_wal_commands(&wal);
+    assert_eq!(state_hash(&replayed), before);
 }

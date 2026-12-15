@@ -5,15 +5,22 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Instant;
 
+use openraft::storage::RaftStateMachine;
 use relia_api::{ApiError, Backend, DepositRequest, LoginRequest};
 use relia_core::{
-    apply_command, Account, AccountStatus, Command, CommandEnvelope, OrderType, Position, Side,
-    State, COMMAND_VERSION, MONEY_SCALE,
+    apply_command, Account, AccountStatus, Command, CommandEnvelope, CommandResponse, Deal,
+    IdempotencyRecord, Order, OrderState, OrderType, Position, Side, State, TimeInForce,
+    COMMAND_VERSION, MONEY_SCALE,
 };
 use relia_node::seed::{demo_symbols, quote_bases, synthetic_quote};
 use relia_node::{DemoSeed, NodeConfig, NodeService, SystemClock};
-use relia_store::{RecordType, Wal, WalEntry};
-use relia_types::{AccountId, GroupId, Money, Qty, Seq, ShardId, SymbolId, TenantId, Timestamp};
+use relia_store::{
+    CoreStateMachine, LogCommand, MetaStore, PersistedMeta, RecordType, Wal, WalEntry,
+};
+use relia_types::{
+    AccountId, DealId, GroupId, Money, OrderId, Price, Qty, Seq, ShardId, SymbolId, TenantId,
+    Timestamp,
+};
 use serde_json::{json, Value};
 
 const BUCKETS_US: &[u64] = &[
@@ -386,6 +393,7 @@ fn valuation() -> Result<Value, Box<dyn Error>> {
         );
         state.recompute_account(account_id);
     }
+    state.rebuild_position_holders();
     let mut seq = 0u64;
     let mut at = ts;
     // Warm up one quote tick.
@@ -580,6 +588,184 @@ fn wal_append_fsync_batch() -> Result<Value, Box<dyn Error>> {
     ))
 }
 
+fn meta_store_write() -> Result<Value, Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let store = MetaStore::new(dir.path().join("wal.meta"));
+    let mut meta = PersistedMeta::default();
+    meta.set_vote(1, 1, true);
+    store.store(&meta)?;
+    let mut durations = Vec::with_capacity(100);
+    for index in 1..=100u64 {
+        meta.set_committed(index, 1);
+        let started = Instant::now();
+        store.store(&meta)?;
+        durations.push(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+    }
+    Ok(suite_json(
+        "meta_store_write",
+        &durations,
+        json!({"sync": "single-file fsync included"}),
+        Some("100 metadata writes with sequence update and durable sync."),
+    ))
+}
+
+fn wal_read_bounds_case(name: &str, entries_count: u64) -> Result<Value, Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut wal = Wal::open(dir.path().join("wal.log"), 0)?;
+    let batch: Vec<WalEntry> = (1..=entries_count)
+        .map(|seq| WalEntry::new(Seq::new(seq), 1, RecordType::Command, vec![3u8; 64]))
+        .collect();
+    wal.append_batch(&batch)?;
+    let start = entries_count / 2;
+    let mut durations = Vec::with_capacity(200);
+    for _ in 0..200 {
+        let started = Instant::now();
+        let found = wal.read_bounds(start..start + 16);
+        std::hint::black_box(found);
+        durations.push(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+    }
+    Ok(suite_json(
+        name,
+        &durations,
+        json!({"entries": entries_count, "read_window": 16}),
+        Some("200 contiguous 16-entry range reads from a populated WAL."),
+    ))
+}
+
+fn populated_state(n: usize) -> Result<State, Box<dyn Error>> {
+    let ts = 1_000_000_000u64;
+    let mut seq = 0u64;
+    let mut state = seeded_state();
+    let account_id = setup_account(&mut state, &mut seq, ts, "1000000.00");
+    let symbol_id = SymbolId::new(1001);
+    let price = Price::parse("1.08433", 5)?;
+    let qty = Qty::parse("0.01", 2)?;
+    let commission = Money::parse("0.00", MONEY_SCALE)?;
+    let zero = Money::zero(MONEY_SCALE)?;
+    let template_command = Command::Deposit {
+        amount: Money::parse("1.00", MONEY_SCALE)?,
+        currency: "USD".into(),
+        reference: "hist".into(),
+    };
+    let template_fingerprint = template_command.fingerprint();
+    for index in 0..n {
+        let order_id = OrderId::new(1_000_000 + index as u64);
+        state.orders.insert(
+            order_id,
+            Order {
+                id: order_id,
+                account_id,
+                symbol_id,
+                client_order_id: format!("hist-order-{index}"),
+                side: Side::Buy,
+                order_type: OrderType::Market,
+                qty,
+                limit_price: None,
+                stop_price: None,
+                state: OrderState::Filled,
+                fill_price: Some(price),
+                deal_id: Some(DealId::new(1_000_000 + index as u64)),
+                reject_code: None,
+                created_ts_micros: Timestamp::from_micros(ts),
+                time_in_force: TimeInForce::Gtc,
+                expires_at_micros: None,
+                triggered: false,
+                triggered_ts_micros: None,
+                updated_ts_micros: None,
+                sl: None,
+                tp: None,
+                parent_order_id: None,
+            },
+        );
+        let deal_id = DealId::new(1_000_000 + index as u64);
+        state.deals.insert(
+            deal_id,
+            Deal {
+                id: deal_id,
+                order_id: Some(order_id),
+                account_id,
+                symbol_id,
+                side: Side::Buy,
+                qty,
+                price,
+                commission,
+                realized_pnl: zero,
+                ts_micros: Timestamp::from_micros(ts),
+                requested_price: None,
+                slippage: None,
+            },
+        );
+        state.idempotency.insert(
+            format!("hist-idem-{index}"),
+            IdempotencyRecord {
+                tenant_id: TenantId::new(1),
+                account_id: Some(account_id),
+                command_fingerprint: template_fingerprint,
+                response: CommandResponse::accepted(),
+            },
+        );
+    }
+    Ok(state)
+}
+
+fn state_clone_case(name: &str, n: usize) -> Result<Value, Box<dyn Error>> {
+    let state = populated_state(n)?;
+    let mut durations = Vec::with_capacity(30);
+    for _ in 0..30 {
+        let started = Instant::now();
+        let cloned = state.clone();
+        std::hint::black_box(cloned);
+        durations.push(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+    }
+    Ok(suite_json(
+        name,
+        &durations,
+        json!({"orders": n, "deals": n, "idempotency": n}),
+        Some("30 full State clones with historical orders, deals, and idempotency entries."),
+    ))
+}
+
+async fn state_apply_growing() -> Result<Value, Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let initial = populated_state(10_000)?;
+    let mut sm = CoreStateMachine::open(dir.path(), 0, initial, None)?;
+    let mut seq = 0u64;
+    let ts = 2_000_000_000u64;
+    let mut durations = Vec::with_capacity(100);
+    for index in 0..100u64 {
+        let at = ts + index * 1_000;
+        let deposit = envelope(
+            &mut seq,
+            Command::Deposit {
+                amount: Money::parse("0.01", MONEY_SCALE)?,
+                currency: "USD".into(),
+                reference: "grow".into(),
+            },
+            &format!("perf:grow:{index}"),
+            Some(AccountId::new(1)),
+            at,
+        );
+        let payload = LogCommand::new(at, 1, deposit).encode()?;
+        let entry = openraft::Entry {
+            log_id: openraft::LogId::new(
+                openraft::CommittedLeaderId::new(1, relia_store::SINGLE_VOTER_NODE_ID),
+                index,
+            ),
+            payload: openraft::EntryPayload::Normal(payload),
+        };
+        let started = Instant::now();
+        let responses = sm.apply(vec![entry]).await?;
+        std::hint::black_box(responses);
+        durations.push(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+    }
+    Ok(suite_json(
+        "state_apply_growing",
+        &durations,
+        json!({"historical_orders": 10_000, "historical_deals": 10_000, "historical_idempotency": 10_000}),
+        Some("100 CoreStateMachine command applies over a 10k-entry historical state."),
+    ))
+}
+
 fn api_error(err: ApiError) -> Box<dyn Error> {
     format!("{}: {}", err.code, err.message).into()
 }
@@ -654,11 +840,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
         valuation()?,
         replay()?,
         wal_append_fsync_batch()?,
+        meta_store_write()?,
+        wal_read_bounds_case("wal_read_bounds_1k", 1_000)?,
+        wal_read_bounds_case("wal_read_bounds_10k", 10_000)?,
+        state_clone_case("state_clone_1k", 1_000)?,
+        state_clone_case("state_clone_10k", 10_000)?,
+        state_apply_growing().await?,
         raft_single_commit().await?,
     ];
+    let hardware = std::env::var("PERF_HARDWARE").unwrap_or_else(|_| "dev".into());
+    let cpus = std::env::var("PERF_CPUS").unwrap_or_default();
+    let memory_limit_mb = std::env::var("PERF_MEM_MB")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok());
+    let runner = std::env::var("PERF_RUNNER").unwrap_or_else(|_| "host".into());
+    let git_sha = std::env::var("PERF_GIT_SHA").unwrap_or_default();
     let report = json!({
-        "hardware": "dev",
+        "hardware": hardware,
         "profile": "release",
+        "cpus": cpus,
+        "memory_limit_mb": memory_limit_mb,
+        "runner": runner,
+        "git_sha": git_sha,
         "suites": suites,
     });
     println!("{}", serde_json::to_string(&report)?);

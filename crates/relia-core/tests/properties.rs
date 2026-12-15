@@ -868,6 +868,32 @@ fn pending_action_strategy() -> impl Strategy<Value = PendingAction> {
 }
 
 fn assert_pending_indexes(state: &State) {
+    let mut expected_holders: std::collections::BTreeMap<
+        SymbolId,
+        std::collections::BTreeSet<AccountId>,
+    > = Default::default();
+    for (account_id, account) in &state.accounts {
+        for (symbol_id, position) in &account.positions {
+            if !position.qty.is_zero() {
+                expected_holders
+                    .entry(*symbol_id)
+                    .or_default()
+                    .insert(*account_id);
+            }
+        }
+    }
+    assert_eq!(state.position_holders, expected_holders);
+    let mut expected_client_orders: std::collections::BTreeMap<
+        AccountId,
+        std::collections::BTreeMap<String, OrderId>,
+    > = Default::default();
+    for order in state.orders.values() {
+        expected_client_orders
+            .entry(order.account_id)
+            .or_default()
+            .insert(order.client_order_id.clone(), order.id);
+    }
+    assert_eq!(state.client_orders, expected_client_orders);
     let mut expected_pending: std::collections::BTreeMap<
         SymbolId,
         std::collections::BTreeSet<OrderId>,

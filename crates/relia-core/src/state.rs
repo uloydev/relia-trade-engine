@@ -9,10 +9,10 @@ use relia_types::{
 use serde::{Deserialize, Serialize};
 
 use crate::calendar::TradingCalendar;
-use crate::command::{Command, CommandResponse};
+use crate::command::CommandResponse;
 
 /// Schema version of the serialized state.
-pub const CORE_SCHEMA_VERSION: u32 = 3;
+pub const CORE_SCHEMA_VERSION: u32 = 5;
 /// Account currency scale in the MVP (USD cents).
 pub const MONEY_SCALE: u8 = 2;
 /// Quotes older than this are stale and block new orders.
@@ -317,7 +317,7 @@ pub struct Challenge {
 pub struct IdempotencyRecord {
     pub tenant_id: TenantId,
     pub account_id: Option<AccountId>,
-    pub command: Command,
+    pub command_fingerprint: [u8; 32],
     pub response: CommandResponse,
 }
 
@@ -343,6 +343,10 @@ pub struct State {
     pub risk: RiskConfig,
     pub pending_by_symbol: BTreeMap<SymbolId, BTreeSet<OrderId>>,
     pub expiry_schedule: BTreeMap<Timestamp, BTreeSet<OrderId>>,
+    /// Duplicate-client-order-id index keyed by account.
+    pub client_orders: BTreeMap<AccountId, BTreeMap<String, OrderId>>,
+    /// Accounts with an open position per symbol.
+    pub position_holders: BTreeMap<SymbolId, BTreeSet<AccountId>>,
 }
 
 impl State {
@@ -368,6 +372,34 @@ impl State {
             risk: RiskConfig::default(),
             pending_by_symbol: BTreeMap::new(),
             expiry_schedule: BTreeMap::new(),
+            client_orders: BTreeMap::new(),
+            position_holders: BTreeMap::new(),
+        }
+    }
+
+    /// Rebuild the per-symbol open-position holder index from accounts.
+    pub fn rebuild_position_holders(&mut self) {
+        self.position_holders.clear();
+        for (account_id, account) in &self.accounts {
+            for (symbol_id, position) in &account.positions {
+                if !position.qty.is_zero() {
+                    self.position_holders
+                        .entry(*symbol_id)
+                        .or_default()
+                        .insert(*account_id);
+                }
+            }
+        }
+    }
+
+    /// Rebuild the duplicate-client-order-id index from the orders map.
+    pub fn rebuild_client_order_index(&mut self) {
+        self.client_orders.clear();
+        for order in self.orders.values() {
+            self.client_orders
+                .entry(order.account_id)
+                .or_default()
+                .insert(order.client_order_id.clone(), order.id);
         }
     }
 

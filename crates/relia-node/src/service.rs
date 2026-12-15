@@ -22,13 +22,15 @@ use relia_core::{
     STALE_AFTER_MICROS,
 };
 use relia_store::{
-    ApplyObserver, CoreStateMachine, LogCommand, ReliaRaftConfig, WalLogStore, SINGLE_VOTER_NODE_ID,
+    ApplyObserver, CoreStateMachine, LogBatch, LogBatchItem, LogCommand, ReliaRaftConfig,
+    WalLogStore, SINGLE_VOTER_NODE_ID,
 };
 use relia_types::{
     AccountId, ChallengeId, ErrorCode, GroupId, Money, OrderId, Price, Qty, ShardId, SymbolId,
     TenantId, Timestamp,
 };
 use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::error::NodeError;
 use crate::metrics::{refresh_gauges, NodeMetrics};
@@ -55,6 +57,220 @@ impl NodeConfig {
     }
 }
 
+const WRITER_QUEUE_CAPACITY: usize = 1024;
+const WRITER_MAX_BATCH_COMMANDS: usize = 64;
+const WRITER_MAX_BATCH_BYTES: usize = 256 * 1024;
+
+struct WriteRequest {
+    envelope: CommandEnvelope,
+    ts_micros: u64,
+    response: oneshot::Sender<Result<CommandResponse, ApiError>>,
+}
+
+enum WriterMessage {
+    Command(Box<WriteRequest>),
+    Group(Vec<WriteRequest>),
+}
+
+fn envelope_byte_hint(envelope: &CommandEnvelope) -> usize {
+    128 + envelope.command_id.len() + envelope.idempotency_key.len()
+}
+
+fn try_push_request(
+    batch: &mut Vec<WriteRequest>,
+    batch_bytes: &mut usize,
+    request: WriteRequest,
+) -> Option<WriteRequest> {
+    let hint = envelope_byte_hint(&request.envelope);
+    if !batch.is_empty()
+        && (batch.len() >= WRITER_MAX_BATCH_COMMANDS
+            || batch_bytes.saturating_add(hint) > WRITER_MAX_BATCH_BYTES)
+    {
+        return Some(request);
+    }
+    *batch_bytes = batch_bytes.saturating_add(hint);
+    batch.push(request);
+    None
+}
+
+fn push_writer_message(
+    batch: &mut Vec<WriteRequest>,
+    batch_bytes: &mut usize,
+    message: WriterMessage,
+) -> Option<WriterMessage> {
+    match message {
+        WriterMessage::Command(request) => try_push_request(batch, batch_bytes, *request)
+            .map(|request| WriterMessage::Command(Box::new(request))),
+        WriterMessage::Group(requests) => {
+            let group_bytes: usize = requests
+                .iter()
+                .map(|request| envelope_byte_hint(&request.envelope))
+                .sum();
+            if !batch.is_empty()
+                && (batch.len().saturating_add(requests.len()) > WRITER_MAX_BATCH_COMMANDS
+                    || batch_bytes.saturating_add(group_bytes) > WRITER_MAX_BATCH_BYTES)
+            {
+                return Some(WriterMessage::Group(requests));
+            }
+            for request in requests {
+                *batch_bytes = batch_bytes.saturating_add(envelope_byte_hint(&request.envelope));
+                batch.push(request);
+            }
+            None
+        }
+    }
+}
+
+async fn flush_writer_batch(
+    batch: Vec<WriteRequest>,
+    raft: &Raft<ReliaRaftConfig>,
+    log_store: &WalLogStore,
+    metrics: &NodeMetrics,
+) {
+    let batch_len = batch.len();
+    metrics.raft_batch_flushes.fetch_add(1, Ordering::Relaxed);
+    metrics
+        .raft_batch_commands
+        .fetch_add(batch_len as u64, Ordering::Relaxed);
+    let mut depth = metrics.command_queue_depth.load(Ordering::Relaxed);
+    loop {
+        let next = depth.saturating_sub(batch_len as u64);
+        match metrics.command_queue_depth.compare_exchange_weak(
+            depth,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => depth = actual,
+        }
+    }
+    let mut senders = Vec::with_capacity(batch_len);
+    let mut commands = Vec::with_capacity(batch_len);
+    for request in batch {
+        senders.push(request.response);
+        commands.push((request.envelope, request.ts_micros));
+    }
+    let term = raft.metrics().borrow().current_term;
+    let is_batch = commands.len() > 1;
+    let payload = if is_batch {
+        let items = commands
+            .into_iter()
+            .map(|(command, ts_micros)| LogBatchItem { ts_micros, command })
+            .collect();
+        LogBatch::new(items).encode()
+    } else {
+        let (command, ts_micros) = commands.into_iter().next().expect("non-empty writer batch");
+        LogCommand::new(ts_micros, term, command).encode()
+    };
+    let payload = match payload {
+        Ok(payload) => payload,
+        Err(err) => {
+            let error = ApiError::new(
+                ErrorCode::Internal,
+                format!("log command encode failed: {err}"),
+            );
+            for sender in senders {
+                let _ = sender.send(Err(error.clone()));
+            }
+            return;
+        }
+    };
+    let written = raft.client_write(payload).await;
+    match written {
+        Ok(written) => {
+            if is_batch {
+                match postcard::from_bytes::<Vec<CommandResponse>>(&written.data) {
+                    Ok(responses) if responses.len() == senders.len() => {
+                        for (sender, response) in senders.into_iter().zip(responses) {
+                            let _ = sender.send(Ok(response));
+                        }
+                    }
+                    Ok(responses) => {
+                        let error = ApiError::new(
+                            ErrorCode::Internal,
+                            format!(
+                                "batch response length mismatch: expected {}, got {}",
+                                senders.len(),
+                                responses.len()
+                            ),
+                        );
+                        for sender in senders {
+                            let _ = sender.send(Err(error.clone()));
+                        }
+                    }
+                    Err(err) => {
+                        let error = ApiError::new(
+                            ErrorCode::Internal,
+                            format!("batch response decode failed: {err}"),
+                        );
+                        for sender in senders {
+                            let _ = sender.send(Err(error.clone()));
+                        }
+                    }
+                }
+            } else {
+                let result = postcard::from_bytes::<CommandResponse>(&written.data).map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::Internal,
+                        format!("command response decode failed: {e}"),
+                    )
+                });
+                if let Some(sender) = senders.into_iter().next() {
+                    let _ = sender.send(result);
+                }
+            }
+        }
+        Err(err) => {
+            let error = map_write_error(err);
+            for sender in senders {
+                let _ = sender.send(Err(error.clone()));
+            }
+        }
+    }
+    if let Ok(entries) = log_store.entry_count() {
+        metrics.wal_entries.store(entries as u64, Ordering::Relaxed);
+    }
+}
+
+async fn writer_loop(
+    mut receiver: mpsc::Receiver<WriterMessage>,
+    raft: Raft<ReliaRaftConfig>,
+    log_store: WalLogStore,
+    metrics: Arc<NodeMetrics>,
+) {
+    let mut pending: Option<WriterMessage> = None;
+    loop {
+        let first = match pending.take() {
+            Some(message) => message,
+            None => match receiver.recv().await {
+                Some(message) => message,
+                None => break,
+            },
+        };
+        let mut batch = Vec::new();
+        let mut batch_bytes = 0usize;
+        if let Some(deferred) = push_writer_message(&mut batch, &mut batch_bytes, first) {
+            pending = Some(deferred);
+        }
+        loop {
+            match receiver.try_recv() {
+                Ok(message) => {
+                    if let Some(deferred) =
+                        push_writer_message(&mut batch, &mut batch_bytes, message)
+                    {
+                        pending = Some(deferred);
+                        break;
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        flush_writer_batch(batch, &raft, &log_store, &metrics).await;
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StoredSession {
     session: Session,
@@ -76,6 +292,7 @@ pub struct NodeService {
     token_counter: AtomicU64,
     command_counter: AtomicU64,
     write_guard: tokio::sync::Mutex<()>,
+    writer_tx: mpsc::Sender<WriterMessage>,
     last_quote_tick_micros: AtomicU64,
     rpc_calls: Arc<AtomicU64>,
     data_dir: PathBuf,
@@ -304,6 +521,13 @@ impl NodeService {
             .map(|b| (b.symbol_id, b))
             .collect();
         let command_counter = snapshot.last_seq.get().saturating_add(1).max(1);
+        let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
+        tokio::spawn(writer_loop(
+            writer_rx,
+            raft.clone(),
+            log_store.clone(),
+            metrics.clone(),
+        ));
         Ok(Arc::new(Self {
             seed,
             account_id,
@@ -318,15 +542,22 @@ impl NodeService {
             token_counter: AtomicU64::new(1),
             command_counter: AtomicU64::new(command_counter),
             write_guard: tokio::sync::Mutex::new(()),
+            writer_tx,
             last_quote_tick_micros: AtomicU64::new(0),
             rpc_calls,
             data_dir: config.data_dir,
         }))
     }
 
-    /// Immutable state snapshot for tests and API views.
+    /// Immutable state snapshot for tests and public convenience.
     pub fn state_snapshot(&self) -> Arc<State> {
         self.state_machine.snapshot_view()
+    }
+
+    fn with_state<R>(&self, f: impl FnOnce(&State) -> Result<R, ApiError>) -> Result<R, ApiError> {
+        self.state_machine
+            .with_state(f)
+            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("state unavailable: {e}")))?
     }
 
     /// Current Raft leader node id.
@@ -360,15 +591,23 @@ impl NodeService {
     }
 
     async fn tick_locked(&self, now_micros: u64) -> Result<(), ApiError> {
-        let snapshot = self.state_snapshot();
-        let symbols: Vec<SymbolSpec> = snapshot.symbols.values().cloned().collect();
-        for spec in symbols {
-            let next_seq = snapshot
-                .quotes
-                .get(&spec.symbol_id)
-                .map(|q| q.quote_seq.saturating_add(1))
-                .unwrap_or(1);
-            let Some(base) = self.quote_bases.get(&spec.symbol_id).copied() else {
+        let symbols: Vec<(SymbolId, u64)> = self.with_state(|state| {
+            Ok(state
+                .symbols
+                .values()
+                .map(|spec| {
+                    let next_seq = state
+                        .quotes
+                        .get(&spec.symbol_id)
+                        .map(|q| q.quote_seq.saturating_add(1))
+                        .unwrap_or(1);
+                    (spec.symbol_id, next_seq)
+                })
+                .collect())
+        })?;
+        let mut commands = Vec::with_capacity(symbols.len());
+        for (symbol_id, next_seq) in symbols {
+            let Some(base) = self.quote_bases.get(&symbol_id).copied() else {
                 continue;
             };
             let (bid, ask, source_ts) = synthetic_quote(&base, next_seq, now_micros);
@@ -377,7 +616,7 @@ impl NodeService {
                 None,
                 "",
                 Command::RecordQuote {
-                    symbol_id: spec.symbol_id,
+                    symbol_id,
                     bid,
                     ask,
                     quote_seq: next_seq,
@@ -386,7 +625,10 @@ impl NodeService {
                 },
                 now_micros,
             );
-            let response = self.submit_command(&envelope, now_micros).await?;
+            commands.push((envelope, now_micros));
+        }
+        let responses = self.submit_commands(commands).await?;
+        for response in responses {
             if let Some(code) = response.code {
                 return Err(ApiError::from_code(code));
             }
@@ -421,30 +663,66 @@ impl NodeService {
         envelope: &CommandEnvelope,
         ts_micros: u64,
     ) -> Result<CommandResponse, ApiError> {
-        let term = self.raft.metrics().borrow().current_term;
-        let record = LogCommand::new(ts_micros, term, envelope.clone());
-        let payload = record.encode().map_err(|e| {
-            ApiError::new(
-                ErrorCode::Internal,
-                format!("log command encode failed: {e}"),
-            )
-        })?;
-        let response = self
-            .raft
-            .client_write(payload)
+        let (response_tx, response_rx) = oneshot::channel();
+        let permit = self
+            .writer_tx
+            .reserve()
             .await
-            .map_err(map_write_error)?;
-        if let Ok(entries) = self.log_store.entry_count() {
-            self.metrics
-                .wal_entries
-                .store(entries as u64, Ordering::Relaxed);
+            .map_err(|_| ApiError::from_code(ErrorCode::Unavailable))?;
+        self.metrics
+            .command_queue_depth
+            .fetch_add(1, Ordering::Relaxed);
+        permit.send(WriterMessage::Command(Box::new(WriteRequest {
+            envelope: envelope.clone(),
+            ts_micros,
+            response: response_tx,
+        })));
+        response_rx
+            .await
+            .map_err(|_| ApiError::from_code(ErrorCode::Unavailable))?
+    }
+
+    async fn submit_commands(
+        &self,
+        commands: Vec<(CommandEnvelope, u64)>,
+    ) -> Result<Vec<CommandResponse>, ApiError> {
+        if commands.is_empty() {
+            return Ok(Vec::new());
         }
-        postcard::from_bytes(&response.data).map_err(|e| {
-            ApiError::new(
-                ErrorCode::Internal,
-                format!("command response decode failed: {e}"),
-            )
-        })
+        if commands.len() == 1 {
+            let (envelope, ts_micros) = commands.into_iter().next().expect("one command");
+            return Ok(vec![self.submit_command(&envelope, ts_micros).await?]);
+        }
+        let count = commands.len();
+        let mut requests = Vec::with_capacity(count);
+        let mut receivers = Vec::with_capacity(count);
+        for (envelope, ts_micros) in commands {
+            let (response_tx, response_rx) = oneshot::channel();
+            requests.push(WriteRequest {
+                envelope,
+                ts_micros,
+                response: response_tx,
+            });
+            receivers.push(response_rx);
+        }
+        let permit = self
+            .writer_tx
+            .reserve()
+            .await
+            .map_err(|_| ApiError::from_code(ErrorCode::Unavailable))?;
+        self.metrics
+            .command_queue_depth
+            .fetch_add(count as u64, Ordering::Relaxed);
+        permit.send(WriterMessage::Group(requests));
+        let mut results = Vec::with_capacity(count);
+        for receiver in receivers {
+            results.push(
+                receiver
+                    .await
+                    .map_err(|_| ApiError::from_code(ErrorCode::Unavailable))?,
+            );
+        }
+        results.into_iter().collect()
     }
 
     fn authorize_account(&self, session: &Session, account_id: AccountId) -> Result<(), ApiError> {
@@ -576,9 +854,14 @@ fn protective_levels(
 ) -> (Option<String>, Option<String>) {
     let mut stop_loss = None;
     let mut take_profit = None;
-    for order in state.orders.values() {
+    let Some(order_ids) = state.pending_by_symbol.get(&symbol_id) else {
+        return (stop_loss, take_profit);
+    };
+    for order_id in order_ids {
+        let Some(order) = state.orders.get(order_id) else {
+            continue;
+        };
         if order.account_id != account_id
-            || order.symbol_id != symbol_id
             || order.parent_order_id.is_none()
             || order.state != OrderState::Active
         {
@@ -891,8 +1174,7 @@ fn outcome_order_result(
 ) -> Result<OrderResult, ApiError> {
     let order = state
         .orders
-        .values()
-        .find(|o| o.id.get() == order_id)
+        .get(&OrderId::new(order_id))
         .ok_or_else(|| ApiError::from_code(ErrorCode::OrderNotFound))?;
     let account = state
         .accounts
@@ -950,13 +1232,15 @@ impl Backend for NodeService {
     }
 
     async fn list_symbols(&self) -> Vec<SymbolView> {
-        let state = self.state_snapshot();
         let now = self.clock.now_micros();
-        state
-            .symbols
-            .values()
-            .map(|spec| symbol_view(spec, now))
-            .collect()
+        self.with_state(|state| {
+            Ok(state
+                .symbols
+                .values()
+                .map(|spec| symbol_view(spec, now))
+                .collect())
+        })
+        .unwrap_or_default()
     }
 
     async fn get_account(
@@ -964,9 +1248,10 @@ impl Backend for NodeService {
         session: &Session,
         account_id: AccountId,
     ) -> Result<AccountView, ApiError> {
-        let state = self.state_snapshot();
-        let account = self.account_for_session(&state, session, account_id)?;
-        Ok(account_view(account))
+        self.with_state(|state| {
+            let account = self.account_for_session(state, session, account_id)?;
+            Ok(account_view(account))
+        })
     }
 
     async fn get_positions(
@@ -974,13 +1259,14 @@ impl Backend for NodeService {
         session: &Session,
         account_id: AccountId,
     ) -> Result<Vec<PositionView>, ApiError> {
-        let state = self.state_snapshot();
-        let account = self.account_for_session(&state, session, account_id)?;
-        Ok(account
-            .positions
-            .values()
-            .map(|pos| position_view(&state, pos))
-            .collect())
+        self.with_state(|state| {
+            let account = self.account_for_session(state, session, account_id)?;
+            Ok(account
+                .positions
+                .values()
+                .map(|pos| position_view(state, pos))
+                .collect())
+        })
     }
 
     async fn get_orders(
@@ -988,19 +1274,20 @@ impl Backend for NodeService {
         session: &Session,
         account_id: AccountId,
     ) -> Result<Vec<OrderView>, ApiError> {
-        let state = self.state_snapshot();
-        self.account_for_session(&state, session, account_id)?;
-        let mut orders: Vec<_> = state
-            .orders
-            .values()
-            .filter(|o| o.account_id == account_id)
-            .collect();
-        orders.sort_by_key(|o| std::cmp::Reverse(o.id.get()));
-        Ok(orders
-            .into_iter()
-            .take(200)
-            .map(|o| order_view(&state, o))
-            .collect())
+        self.with_state(|state| {
+            self.account_for_session(state, session, account_id)?;
+            let mut orders: Vec<_> = state
+                .orders
+                .values()
+                .filter(|o| o.account_id == account_id)
+                .collect();
+            orders.sort_by_key(|o| std::cmp::Reverse(o.id.get()));
+            Ok(orders
+                .into_iter()
+                .take(200)
+                .map(|o| order_view(state, o))
+                .collect())
+        })
     }
 
     async fn get_quotes(
@@ -1010,41 +1297,42 @@ impl Backend for NodeService {
     ) -> Result<Vec<QuoteView>, ApiError> {
         let now = self.clock.now_micros().as_micros();
         self.tick_quotes(false).await?;
-        let state = self.state_snapshot();
-        let wanted: Option<Vec<SymbolId>> = match symbols {
-            Some(raw) if !raw.trim().is_empty() => {
-                let mut ids = Vec::new();
-                for part in raw.split(',') {
-                    let name = part.trim();
-                    if name.is_empty() {
+        self.with_state(|state| {
+            let wanted: Option<Vec<SymbolId>> = match symbols {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let mut ids = Vec::new();
+                    for part in raw.split(',') {
+                        let name = part.trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let id = symbol_id_by_name(state, name)
+                            .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
+                        ids.push(id);
+                    }
+                    Some(ids)
+                }
+                _ => None,
+            };
+            let mut out = Vec::new();
+            for (id, spec) in &state.symbols {
+                if let Some(list) = &wanted {
+                    if !list.contains(id) {
                         continue;
                     }
-                    let id = symbol_id_by_name(&state, name)
-                        .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
-                    ids.push(id);
                 }
-                Some(ids)
-            }
-            _ => None,
-        };
-        let mut out = Vec::new();
-        for (id, spec) in &state.symbols {
-            if let Some(list) = &wanted {
-                if !list.contains(id) {
-                    continue;
+                if let Some(quote) = state.quotes.get(id) {
+                    out.push(quote_view(
+                        state,
+                        &spec.symbol,
+                        quote,
+                        self.quote_bases.get(id),
+                        now,
+                    ));
                 }
             }
-            if let Some(quote) = state.quotes.get(id) {
-                out.push(quote_view(
-                    &state,
-                    &spec.symbol,
-                    quote,
-                    self.quote_bases.get(id),
-                    now,
-                ));
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     async fn place_order(
@@ -1066,14 +1354,16 @@ impl Backend for NodeService {
         let side = parse_side(&request.side)?;
         let order_type = parse_order_type(&request.order_type)?;
         let now = self.clock.now_micros().as_micros();
-        let state = self.state_snapshot();
-        let symbol_id = symbol_id_by_name(&state, &request.symbol)
-            .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
-        let spec = state
-            .symbols
-            .get(&symbol_id)
-            .cloned()
-            .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
+        let (symbol_id, spec) = self.with_state(|state| {
+            let symbol_id = symbol_id_by_name(state, &request.symbol)
+                .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
+            let spec = state
+                .symbols
+                .get(&symbol_id)
+                .cloned()
+                .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
+            Ok((symbol_id, spec))
+        })?;
         let qty = parse_decimal_amount(&request.qty, spec.qty_scale)?;
         let limit_price = parse_optional_price(request.limit_price.as_deref(), spec.price_scale)?;
         let stop_price = parse_optional_price(request.stop_price.as_deref(), spec.price_scale)?;
@@ -1110,8 +1400,7 @@ impl Backend for NodeService {
             .order_id
             .ok_or_else(|| ApiError::from_code(ErrorCode::Internal))?;
         let response_account = response.account_id.unwrap_or(account_id);
-        let state = self.state_snapshot();
-        outcome_order_result(&state, response_account, order_id.get())
+        self.with_state(|state| outcome_order_result(state, response_account, order_id.get()))
     }
 
     async fn modify_order(
@@ -1127,18 +1416,19 @@ impl Backend for NodeService {
                 "Idempotency-Key header is required.",
             ));
         }
-        let state = self.state_snapshot();
-        let order = state
-            .orders
-            .get(&order_id)
-            .cloned()
-            .ok_or_else(|| ApiError::from_code(ErrorCode::OrderNotFound))?;
-        self.account_for_session(&state, session, order.account_id)?;
-        let spec = state
-            .symbols
-            .get(&order.symbol_id)
-            .cloned()
-            .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
+        let (account_id, spec) = self.with_state(|state| {
+            let order = state
+                .orders
+                .get(&order_id)
+                .ok_or_else(|| ApiError::from_code(ErrorCode::OrderNotFound))?;
+            self.account_for_session(state, session, order.account_id)?;
+            let spec = state
+                .symbols
+                .get(&order.symbol_id)
+                .cloned()
+                .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
+            Ok((order.account_id, spec))
+        })?;
         let qty = match request.qty.as_deref() {
             Some(raw) => Some(parse_decimal_amount(raw, spec.qty_scale)?),
             None => None,
@@ -1152,7 +1442,6 @@ impl Backend for NodeService {
         let (sl, clear_sl) = parse_optional_price_update(request.sl.as_deref(), spec.price_scale)?;
         let (tp, clear_tp) = parse_optional_price_update(request.tp.as_deref(), spec.price_scale)?;
         let now = self.clock.now_micros().as_micros();
-        let account_id = order.account_id;
         let envelope = self.next_command(
             session.tenant_id,
             Some(account_id),
@@ -1175,12 +1464,8 @@ impl Backend for NodeService {
         if let Some(code) = response.code {
             return Err(ApiError::from_code(code));
         }
-        let state = self.state_snapshot();
-        outcome_order_result(
-            &state,
-            response.account_id.unwrap_or(account_id),
-            order_id.get(),
-        )
+        let response_account = response.account_id.unwrap_or(account_id);
+        self.with_state(|state| outcome_order_result(state, response_account, order_id.get()))
     }
 
     async fn cancel_order(
@@ -1195,15 +1480,15 @@ impl Backend for NodeService {
                 "Idempotency-Key header is required.",
             ));
         }
-        let state = self.state_snapshot();
-        let order = state
-            .orders
-            .get(&order_id)
-            .cloned()
-            .ok_or_else(|| ApiError::from_code(ErrorCode::OrderNotFound))?;
-        self.account_for_session(&state, session, order.account_id)?;
+        let account_id = self.with_state(|state| {
+            let order = state
+                .orders
+                .get(&order_id)
+                .ok_or_else(|| ApiError::from_code(ErrorCode::OrderNotFound))?;
+            self.account_for_session(state, session, order.account_id)?;
+            Ok(order.account_id)
+        })?;
         let now = self.clock.now_micros().as_micros();
-        let account_id = order.account_id;
         let envelope = self.next_command(
             session.tenant_id,
             Some(account_id),
@@ -1215,12 +1500,8 @@ impl Backend for NodeService {
         if let Some(code) = response.code {
             return Err(ApiError::from_code(code));
         }
-        let state = self.state_snapshot();
-        outcome_order_result(
-            &state,
-            response.account_id.unwrap_or(account_id),
-            order_id.get(),
-        )
+        let response_account = response.account_id.unwrap_or(account_id);
+        self.with_state(|state| outcome_order_result(state, response_account, order_id.get()))
     }
 
     async fn close_position(
@@ -1239,14 +1520,16 @@ impl Backend for NodeService {
             ));
         }
         let now = self.clock.now_micros().as_micros();
-        let state = self.state_snapshot();
-        let symbol_id = symbol_id_by_name(&state, symbol)
-            .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
-        let spec = state
-            .symbols
-            .get(&symbol_id)
-            .cloned()
-            .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
+        let (symbol_id, spec) = self.with_state(|state| {
+            let symbol_id = symbol_id_by_name(state, symbol)
+                .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
+            let spec = state
+                .symbols
+                .get(&symbol_id)
+                .cloned()
+                .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
+            Ok((symbol_id, spec))
+        })?;
         let qty = match request.qty.as_deref() {
             Some(raw) if !raw.trim().is_empty() => Some(parse_decimal_amount(raw, spec.qty_scale)?),
             _ => None,
@@ -1266,8 +1549,7 @@ impl Backend for NodeService {
             .order_id
             .ok_or_else(|| ApiError::from_code(ErrorCode::Internal))?;
         let response_account = response.account_id.unwrap_or(account_id);
-        let state = self.state_snapshot();
-        outcome_order_result(&state, response_account, order_id.get())
+        self.with_state(|state| outcome_order_result(state, response_account, order_id.get()))
     }
 
     async fn deposit(
@@ -1280,17 +1562,15 @@ impl Backend for NodeService {
         if !session.has_scope("admin") {
             return Err(ApiError::from_code(ErrorCode::Forbidden));
         }
-        let state = self.state_snapshot();
-        self.account_for_session(&state, session, account_id)?;
+        let currency = self.with_state(|state| {
+            let account = self.account_for_session(state, session, account_id)?;
+            Ok(request
+                .currency
+                .clone()
+                .unwrap_or_else(|| account.currency.clone()))
+        })?;
         let amount = parse_money(&request.amount, 2)?;
         let now = self.clock.now_micros().as_micros();
-        let currency = request.currency.clone().unwrap_or_else(|| {
-            state
-                .accounts
-                .get(&account_id)
-                .map(|a| a.currency.clone())
-                .unwrap_or_else(|| "USD".into())
-        });
         let envelope = self.next_command(
             session.tenant_id,
             Some(account_id),
@@ -1306,12 +1586,13 @@ impl Backend for NodeService {
         if let Some(code) = response.code {
             return Err(ApiError::from_code(code));
         }
-        let state = self.state_snapshot();
-        let account = state
-            .accounts
-            .get(&account_id)
-            .ok_or_else(|| ApiError::from_code(ErrorCode::AccountNotFound))?;
-        Ok(account_view(account))
+        self.with_state(|state| {
+            let account = state
+                .accounts
+                .get(&account_id)
+                .ok_or_else(|| ApiError::from_code(ErrorCode::AccountNotFound))?;
+            Ok(account_view(account))
+        })
     }
 
     async fn withdraw(
@@ -1324,17 +1605,15 @@ impl Backend for NodeService {
         if !session.has_scope("admin") {
             return Err(ApiError::from_code(ErrorCode::Forbidden));
         }
-        let state = self.state_snapshot();
-        self.account_for_session(&state, session, account_id)?;
+        let currency = self.with_state(|state| {
+            let account = self.account_for_session(state, session, account_id)?;
+            Ok(request
+                .currency
+                .clone()
+                .unwrap_or_else(|| account.currency.clone()))
+        })?;
         let amount = parse_money(&request.amount, 2)?;
         let now = self.clock.now_micros().as_micros();
-        let currency = request.currency.clone().unwrap_or_else(|| {
-            state
-                .accounts
-                .get(&account_id)
-                .map(|a| a.currency.clone())
-                .unwrap_or_else(|| "USD".into())
-        });
         let envelope = self.next_command(
             session.tenant_id,
             Some(account_id),
@@ -1350,12 +1629,13 @@ impl Backend for NodeService {
         if let Some(code) = response.code {
             return Err(ApiError::from_code(code));
         }
-        let state = self.state_snapshot();
-        let account = state
-            .accounts
-            .get(&account_id)
-            .ok_or_else(|| ApiError::from_code(ErrorCode::AccountNotFound))?;
-        Ok(account_view(account))
+        self.with_state(|state| {
+            let account = state
+                .accounts
+                .get(&account_id)
+                .ok_or_else(|| ApiError::from_code(ErrorCode::AccountNotFound))?;
+            Ok(account_view(account))
+        })
     }
 
     async fn start_challenge(
@@ -1372,8 +1652,10 @@ impl Backend for NodeService {
                 "Idempotency-Key header is required.",
             ));
         }
-        let state = self.state_snapshot();
-        self.account_for_session(&state, session, account_id)?;
+        self.with_state(|state| {
+            self.account_for_session(state, session, account_id)?;
+            Ok(())
+        })?;
         let rules = parse_challenge_rules(&request.rules)?;
         let now = self.clock.now_micros().as_micros();
         let envelope = self.next_command(
@@ -1390,12 +1672,12 @@ impl Backend for NodeService {
         let challenge_id = response
             .challenge_id
             .ok_or_else(|| ApiError::from_code(ErrorCode::Internal))?;
-        let state = self.state_snapshot();
-        let challenge = state
-            .challenges
-            .get(&challenge_id)
-            .ok_or_else(|| ApiError::new(ErrorCode::InvalidArgument, "Challenge was not found."))?;
-        Ok(challenge_view(&state, challenge))
+        self.with_state(|state| {
+            let challenge = state.challenges.get(&challenge_id).ok_or_else(|| {
+                ApiError::new(ErrorCode::InvalidArgument, "Challenge was not found.")
+            })?;
+            Ok(challenge_view(state, challenge))
+        })
     }
 
     async fn list_challenges(
@@ -1403,14 +1685,15 @@ impl Backend for NodeService {
         session: &Session,
         account_id: AccountId,
     ) -> Result<Vec<ChallengeView>, ApiError> {
-        let state = self.state_snapshot();
-        self.account_for_session(&state, session, account_id)?;
-        Ok(state
-            .challenges
-            .values()
-            .filter(|c| c.account_id == account_id)
-            .map(|c| challenge_view(&state, c))
-            .collect())
+        self.with_state(|state| {
+            self.account_for_session(state, session, account_id)?;
+            Ok(state
+                .challenges
+                .values()
+                .filter(|c| c.account_id == account_id)
+                .map(|c| challenge_view(state, c))
+                .collect())
+        })
     }
 
     async fn get_challenge(
@@ -1418,13 +1701,13 @@ impl Backend for NodeService {
         session: &Session,
         challenge_id: ChallengeId,
     ) -> Result<ChallengeView, ApiError> {
-        let state = self.state_snapshot();
-        let challenge = state
-            .challenges
-            .get(&challenge_id)
-            .ok_or_else(|| ApiError::new(ErrorCode::InvalidArgument, "Challenge was not found."))?;
-        self.account_for_session(&state, session, challenge.account_id)?;
-        Ok(challenge_view(&state, challenge))
+        self.with_state(|state| {
+            let challenge = state.challenges.get(&challenge_id).ok_or_else(|| {
+                ApiError::new(ErrorCode::InvalidArgument, "Challenge was not found.")
+            })?;
+            self.account_for_session(state, session, challenge.account_id)?;
+            Ok(challenge_view(state, challenge))
+        })
     }
 
     async fn reset_challenge(
@@ -1439,13 +1722,13 @@ impl Backend for NodeService {
                 "Idempotency-Key header is required.",
             ));
         }
-        let state = self.state_snapshot();
-        let challenge = state
-            .challenges
-            .get(&challenge_id)
-            .ok_or_else(|| ApiError::new(ErrorCode::InvalidArgument, "Challenge was not found."))?;
-        let account_id = challenge.account_id;
-        self.account_for_session(&state, session, account_id)?;
+        let account_id = self.with_state(|state| {
+            let challenge = state.challenges.get(&challenge_id).ok_or_else(|| {
+                ApiError::new(ErrorCode::InvalidArgument, "Challenge was not found.")
+            })?;
+            self.account_for_session(state, session, challenge.account_id)?;
+            Ok(challenge.account_id)
+        })?;
         let now = self.clock.now_micros().as_micros();
         let envelope = self.next_command(
             session.tenant_id,
@@ -1458,17 +1741,28 @@ impl Backend for NodeService {
         if let Some(code) = response.code {
             return Err(ApiError::from_code(code));
         }
-        let state = self.state_snapshot();
-        let challenge = state
-            .challenges
-            .get(&challenge_id)
-            .ok_or_else(|| ApiError::new(ErrorCode::InvalidArgument, "Challenge was not found."))?;
-        Ok(challenge_view(&state, challenge))
+        self.with_state(|state| {
+            let challenge = state.challenges.get(&challenge_id).ok_or_else(|| {
+                ApiError::new(ErrorCode::InvalidArgument, "Challenge was not found.")
+            })?;
+            Ok(challenge_view(state, challenge))
+        })
     }
 
     async fn metrics(&self) -> String {
-        let state = self.state_snapshot();
-        refresh_gauges(&self.metrics, &state);
+        self.with_state(|state| {
+            refresh_gauges(&self.metrics, state);
+            Ok(())
+        })
+        .ok();
+        if let Ok(writes) = self.log_store.meta_write_count() {
+            self.metrics.meta_writes.store(writes, Ordering::Relaxed);
+        }
+        if let Ok(calls) = self.log_store.save_committed_call_count() {
+            self.metrics
+                .save_committed_calls
+                .store(calls, Ordering::Relaxed);
+        }
         if let Ok(entries) = self.log_store.entry_count() {
             self.metrics
                 .wal_entries

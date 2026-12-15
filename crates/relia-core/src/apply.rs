@@ -845,6 +845,7 @@ fn execute_fill(
         ];
         let _ = post_ledger(state, account_id, ts, postings).map_err(|_| ErrorCode::Internal)?;
     }
+    let position_after_present = position_after.is_some();
     if let Some(acc) = state.accounts.get_mut(&account_id) {
         acc.balance = acc
             .balance
@@ -857,6 +858,18 @@ fn execute_fill(
             None => {
                 acc.positions.remove(&symbol_id);
             }
+        }
+    }
+    if position_after_present {
+        state
+            .position_holders
+            .entry(symbol_id)
+            .or_default()
+            .insert(account_id);
+    } else if let Some(holders) = state.position_holders.get_mut(&symbol_id) {
+        holders.remove(&account_id);
+        if holders.is_empty() {
+            state.position_holders.remove(&symbol_id);
         }
     }
     state.recompute_account(account_id);
@@ -937,20 +950,19 @@ fn apply_place_order(
     let Some(account_id) = envelope.account_id else {
         return reject(state, ErrorCode::AccountNotFound);
     };
-    let Some(account) = state.accounts.get(&account_id).cloned() else {
+    let Some(account) = state.accounts.get(&account_id) else {
         return reject(state, ErrorCode::AccountNotFound);
     };
+    let account_status = account.status;
+    let account_leverage = account.leverage;
+    let account_free_margin = account.free_margin;
     if *order_type != OrderType::Market {
         return reject(state, ErrorCode::UnsupportedOrderType);
     }
-    if account.status != AccountStatus::Active {
+    if account_status != AccountStatus::Active {
         return reject(state, ErrorCode::AccountInactive);
     }
-    if state
-        .orders
-        .values()
-        .any(|o| o.account_id == account_id && o.client_order_id == *client_order_id)
-    {
+    if has_client_order(state, account_id, client_order_id) {
         return reject(state, ErrorCode::DuplicateOrderId);
     }
     let Some(spec) = state.symbols.get(symbol_id).cloned() else {
@@ -994,12 +1006,12 @@ fn apply_place_order(
         fill_price,
         *qty,
         spec.contract_size,
-        account.leverage,
+        account_leverage,
         MONEY_SCALE,
     ) else {
         return reject(state, ErrorCode::Internal);
     };
-    if margin > account.free_margin {
+    if margin > account_free_margin {
         return reject(state, ErrorCode::NoMoney);
     }
 
@@ -1029,7 +1041,7 @@ fn apply_place_order(
         tp: *tp,
         parent_order_id: None,
     };
-    state.orders.insert(order_id, order);
+    insert_order(state, order);
     let accepted = emit(
         state,
         term,
@@ -1205,34 +1217,21 @@ fn check_stops_level(
         return Ok(());
     }
     let current = side_quote_price(side, quote);
-    let mut references = Vec::new();
+    let check = |price: Option<Price>| -> Result<(), ErrorCode> {
+        match price {
+            Some(price) if price_too_close(price, current, spec) => Err(ErrorCode::OrderTooClose),
+            _ => Ok(()),
+        }
+    };
     match order_type {
-        OrderType::Market => {}
-        OrderType::Limit => {
-            if let Some(limit) = limit_price {
-                references.push(limit);
-            }
-        }
-        OrderType::Stop => {
-            if let Some(stop) = stop_price {
-                references.push(stop);
-            }
-        }
+        OrderType::Market => Ok(()),
+        OrderType::Limit => check(limit_price),
+        OrderType::Stop => check(stop_price),
         OrderType::StopLimit => {
-            if let Some(stop) = stop_price {
-                references.push(stop);
-            }
-            if let Some(limit) = limit_price {
-                references.push(limit);
-            }
+            check(stop_price)?;
+            check(limit_price)
         }
     }
-    for reference in references {
-        if price_too_close(reference, current, spec) {
-            return Err(ErrorCode::OrderTooClose);
-        }
-    }
-    Ok(())
 }
 
 fn check_freeze_level(state: &State, order: &Order, quote: &QuoteState) -> Result<(), ErrorCode> {
@@ -1297,6 +1296,34 @@ fn resolve_expiry(
     }
 }
 
+fn insert_order(state: &mut State, order: Order) {
+    state
+        .client_orders
+        .entry(order.account_id)
+        .or_default()
+        .insert(order.client_order_id.clone(), order.id);
+    state.orders.insert(order.id, order);
+}
+
+fn remove_order(state: &mut State, order_id: OrderId) {
+    if let Some(order) = state.orders.remove(&order_id) {
+        if let Some(orders) = state.client_orders.get_mut(&order.account_id) {
+            orders.remove(&order.client_order_id);
+            if orders.is_empty() {
+                state.client_orders.remove(&order.account_id);
+            }
+        }
+    }
+}
+
+fn has_client_order(state: &State, account_id: AccountId, client_order_id: &str) -> bool {
+    state
+        .client_orders
+        .get(&account_id)
+        .map(|orders| orders.contains_key(client_order_id))
+        .unwrap_or(false)
+}
+
 fn add_pending_index(state: &mut State, order: &Order) {
     if !matches!(order.state, OrderState::Pending | OrderState::Active) {
         return;
@@ -1344,16 +1371,15 @@ fn sweep_expired(
     causation_id: &str,
     events: &mut Vec<EventEnvelope>,
 ) {
-    let due_keys: Vec<Timestamp> = state
-        .expiry_schedule
-        .range(..=ts)
-        .map(|(key, _)| *key)
-        .collect();
+    let Some((first_key, _)) = state.expiry_schedule.first_key_value() else {
+        return;
+    };
+    if *first_key > ts {
+        return;
+    }
     let mut due_ids = BTreeSet::new();
-    for key in due_keys {
-        if let Some(orders) = state.expiry_schedule.get(&key) {
-            due_ids.extend(orders.iter().copied());
-        }
+    for (_, orders) in state.expiry_schedule.range(..=ts) {
+        due_ids.extend(orders.iter().copied());
     }
     for order_id in due_ids {
         let Some(order) = state.orders.get(&order_id).cloned() else {
@@ -1394,23 +1420,36 @@ fn cancel_pending_for_inactive_accounts(
     causation_id: &str,
     events: &mut Vec<EventEnvelope>,
 ) {
+    if state.pending_by_symbol.is_empty() {
+        return;
+    }
+    if !state.accounts.values().any(|account| {
+        matches!(
+            account.status,
+            AccountStatus::StopOut | AccountStatus::Suspended | AccountStatus::Closed
+        )
+    }) {
+        return;
+    }
     let mut to_cancel = BTreeSet::new();
-    for order in state.orders.values() {
-        if !matches!(order.state, OrderState::Pending | OrderState::Active) {
-            continue;
-        }
-        let inactive = state
-            .accounts
-            .get(&order.account_id)
-            .map(|account| {
-                matches!(
-                    account.status,
-                    AccountStatus::StopOut | AccountStatus::Suspended | AccountStatus::Closed
-                )
-            })
-            .unwrap_or(true);
-        if inactive {
-            to_cancel.insert(order.id);
+    for orders in state.pending_by_symbol.values() {
+        for order_id in orders {
+            let Some(order) = state.orders.get(order_id) else {
+                continue;
+            };
+            let inactive = state
+                .accounts
+                .get(&order.account_id)
+                .map(|account| {
+                    matches!(
+                        account.status,
+                        AccountStatus::StopOut | AccountStatus::Suspended | AccountStatus::Closed
+                    )
+                })
+                .unwrap_or(true);
+            if inactive {
+                to_cancel.insert(order.id);
+            }
         }
     }
     for order_id in to_cancel {
@@ -1670,7 +1709,7 @@ fn create_protective_orders(
             tp: None,
             parent_order_id: Some(parent_order_id),
         };
-        state.orders.insert(order_id, order);
+        insert_order(state, order);
         if let Some(stored) = state.orders.get(&order_id).cloned() {
             add_pending_index(state, &stored);
         }
@@ -1720,7 +1759,7 @@ fn create_protective_orders(
             tp: None,
             parent_order_id: Some(parent_order_id),
         };
-        state.orders.insert(order_id, order);
+        insert_order(state, order);
         if let Some(stored) = state.orders.get(&order_id).cloned() {
             add_pending_index(state, &stored);
         }
@@ -2283,7 +2322,7 @@ fn close_position_internal(
         tp: None,
         parent_order_id: None,
     };
-    state.orders.insert(order_id, order);
+    insert_order(state, order);
     let accepted = emit(
         state,
         term,
@@ -2318,7 +2357,7 @@ fn close_position_internal(
     let (deal, fill_events) = match fill {
         Ok(v) => v,
         Err(code) => {
-            state.orders.remove(&order_id);
+            remove_order(state, order_id);
             return Err(code);
         }
     };
@@ -2342,16 +2381,26 @@ fn evaluate_account_risk(
     causation_id: &str,
     events: &mut Vec<EventEnvelope>,
 ) {
-    let Some(acc) = state.accounts.get(&account_id).cloned() else {
+    let Some((positions_len, level, status, equity, used_margin)) =
+        state.accounts.get(&account_id).map(|acc| {
+            (
+                acc.positions.len(),
+                acc.margin_level_bps,
+                acc.status,
+                acc.equity,
+                acc.used_margin,
+            )
+        })
+    else {
         return;
     };
-    if acc.positions.is_empty() {
+    if positions_len == 0 {
         return;
     }
-    let Some(level) = acc.margin_level_bps else {
+    let Some(level) = level else {
         return;
     };
-    if level <= state.risk.margin_call_bps && acc.status == AccountStatus::Active {
+    if level <= state.risk.margin_call_bps && status == AccountStatus::Active {
         if let Some(a) = state.accounts.get_mut(&account_id) {
             a.status = AccountStatus::MarginCall;
         }
@@ -2362,8 +2411,8 @@ fn evaluate_account_risk(
             causation_id,
             EventPayload::MarginCallTriggered {
                 account_id,
-                equity: acc.equity,
-                used_margin: acc.used_margin,
+                equity,
+                used_margin,
                 margin_level_bps: level,
             },
         ));
@@ -2371,7 +2420,7 @@ fn evaluate_account_risk(
     if level > state.risk.stop_out_bps {
         return;
     }
-    let max_iters = acc.positions.len().saturating_add(1);
+    let max_iters = positions_len.saturating_add(1);
     let mut closed_symbols = Vec::new();
     let mut realized_total = zero_money();
     for _ in 0..max_iters {
@@ -2707,10 +2756,8 @@ fn apply_record_quote(
         }
     }
 
-    for (account_id, account) in &state.accounts {
-        if account.positions.contains_key(symbol_id) {
-            affected.insert(*account_id);
-        }
+    if let Some(holders) = state.position_holders.get(symbol_id) {
+        affected.extend(holders.iter().copied());
     }
     // Step 6: revalue affected accounts, recompute, evaluate risk and challenges.
     for account_id in affected {
@@ -2753,15 +2800,21 @@ fn evaluate_challenges_for_account(
     causation_id: &str,
     events: &mut Vec<EventEnvelope>,
 ) {
-    let Some(account) = state.accounts.get(&account_id).cloned() else {
+    if state.challenges.is_empty() {
         return;
-    };
+    }
     let challenge_ids: Vec<ChallengeId> = state
         .challenges
         .iter()
         .filter(|(_, c)| c.account_id == account_id && !c.passed && !c.failed)
         .map(|(id, _)| *id)
         .collect();
+    if challenge_ids.is_empty() {
+        return;
+    }
+    let Some(account) = state.accounts.get(&account_id).cloned() else {
+        return;
+    };
     for challenge_id in challenge_ids {
         let Some(challenge) = state.challenges.get(&challenge_id).cloned() else {
             continue;
@@ -3082,17 +3135,16 @@ fn apply_place_order_v2(
     let Some(account_id) = envelope.account_id else {
         return reject(state, ErrorCode::AccountNotFound);
     };
-    let Some(account) = state.accounts.get(&account_id).cloned() else {
+    let Some(account) = state.accounts.get(&account_id) else {
         return reject(state, ErrorCode::AccountNotFound);
     };
-    if account.status != AccountStatus::Active {
+    let account_status = account.status;
+    let account_leverage = account.leverage;
+    let account_free_margin = account.free_margin;
+    if account_status != AccountStatus::Active {
         return reject(state, ErrorCode::AccountInactive);
     }
-    if state
-        .orders
-        .values()
-        .any(|o| o.account_id == account_id && o.client_order_id == *client_order_id)
-    {
+    if has_client_order(state, account_id, client_order_id) {
         return reject(state, ErrorCode::DuplicateOrderId);
     }
     let Some(spec) = state.symbols.get(symbol_id).cloned() else {
@@ -3146,12 +3198,12 @@ fn apply_place_order_v2(
         reference,
         *qty,
         spec.contract_size,
-        account.leverage,
+        account_leverage,
         MONEY_SCALE,
     ) else {
         return reject(state, ErrorCode::Internal);
     };
-    if margin > account.free_margin {
+    if margin > account_free_margin {
         return reject(state, ErrorCode::NoMoney);
     }
 
@@ -3186,7 +3238,7 @@ fn apply_place_order_v2(
         tp: *tp,
         parent_order_id: None,
     };
-    state.orders.insert(order_id, order);
+    insert_order(state, order);
     let accepted = emit(
         state,
         term,
@@ -3749,6 +3801,7 @@ pub fn apply_command(
         };
     }
     let mutating = !matches!(envelope.payload, Command::RecordQuote { .. });
+    let command_fingerprint = mutating.then(|| envelope.payload.fingerprint());
     if mutating {
         if envelope.idempotency_key.is_empty() || envelope.idempotency_key.len() > 128 {
             let event = reject_event(state, term, ts, envelope, ErrorCode::InvalidArgument);
@@ -3757,10 +3810,11 @@ pub fn apply_command(
                 events: vec![event],
             };
         }
+        let fingerprint = command_fingerprint.expect("mutating command fingerprint");
         if let Some(existing) = state.idempotency.get(&envelope.idempotency_key) {
             if existing.tenant_id == envelope.tenant_id
                 && existing.account_id == envelope.account_id
-                && existing.command == envelope.payload
+                && existing.command_fingerprint == fingerprint
             {
                 let mut response = existing.response.clone();
                 response.idempotent_replay = true;
@@ -3803,7 +3857,7 @@ pub fn apply_command(
             IdempotencyRecord {
                 tenant_id: envelope.tenant_id,
                 account_id: envelope.account_id,
-                command: envelope.payload.clone(),
+                command_fingerprint: command_fingerprint.expect("mutating command fingerprint"),
                 response: response.clone(),
             },
         );

@@ -443,11 +443,51 @@ Frame:
 | 4 | 8 | `seq u64` |
 | 12 | 8 | `term u64` |
 | 20 | 2 | record type `u16` (1=command, 2=noop, 3=membership, 4=snapshot-marker) |
-| 22 | N | payload (canonical JSON/CBOR) |
+| 22 | N | payload (versioned postcard bytes) |
 | 22+N | 4 | CRC32C over bytes `[4 .. 22+N]` |
 
 Rules: append-only; fsync before ack (strict default); a torn tail (short frame or bad CRC at
 EOF) is discarded and logged; a CRC mismatch **not** at the tail is `CORRUPT_LOG` (hard fail).
+
+#### 3.1.1 Command log payload versions
+
+Command frames (`RecordType::Command`) carry a versioned postcard payload. The first `u16`
+selects the decoder:
+
+- `v = 1` (`LogCommand`): `{v: 1, ts_micros, term, command}`. Kept unchanged for existing WAL
+  frames and single-command Raft writes. Entry response is a postcard `CommandResponse`.
+- `v = 2` (`LogBatch`): `{v: 2, items: [{ts_micros, command}, ...]}`. Applied in item order with
+  the entry's term and each item's timestamp; idempotency, event sequence, and gap checks are
+  identical to sequential commands. Entry response is a postcard `Vec<CommandResponse>`.
+  Empty batches and unknown versions fail closed.
+
+Group commit writes v1 for one drained command and v2 for multi-command batches.
+
+#### 3.1.2 Metadata file `wal.meta` v2
+
+Raft vote, purged, and committed pointers are stored in two fixed 512-byte slots written
+alternately with `pwrite` and one `fsync` on a single file (no temp file, rename, or directory
+sync). Each slot is:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | magic `RM2S` |
+| 4 | 2 | format version 2 |
+| 6 | 2 | reserved (0) |
+| 8 | 8 | monotonically increasing slot sequence `u64` |
+| 16 | 4 | payload length `u32` |
+| 20 | N | postcard `PersistedMeta` |
+| 508 | 4 | CRC32C over slot bytes `4..508` |
+
+Writes reuse the slot that does not hold the newest valid sequence. The loader accepts legacy v1
+`RMET` files, picks the valid v2 slot with the highest sequence, and fails closed if no slot is
+valid. Field semantics (vote, purged, committed) are unchanged. In-process `MetaStore` caches the
+next slot/sequence after the first read; `load()` refreshes the cache. Duplicate `save_vote`,
+`save_committed`, and `purge` metadata values are skipped without another write.
+
+WAL appends use `pwrite` at the tracked offset, reuse an encode scratch buffer, and best-effort
+preallocate extents with Linux `fallocate(FALLOC_FL_KEEP_SIZE)`; every append still ends with
+`sync_all`.
 
 ### 3.2 Command envelope (payload of a log frame)
 
@@ -508,7 +548,7 @@ every mutating command.
 {
   "v": 1,
   "shard_id": 0,
-  "schema_version": 3,
+  "schema_version": 5,
   "last_applied_seq": 9000,
   "last_log_index": 9123,
   "last_log_term": 7,
@@ -556,6 +596,11 @@ Recorded once, consumed by live and replay identically.
    replay test. Historical event meaning is never rewritten.
 3. **WAL:** format version in the file header; unknown major = refuse to open.
 4. **Snapshots:** `schema_version` gating; a node refuses to load a snapshot it cannot upcast.
+   Schema v4 added the deterministic `client_orders` duplicate-order index; schema v5 adds the
+   per-symbol `position_holders` index and replaces stored idempotency payloads with a 32-byte
+   BLAKE3 fingerprint of the canonical postcard `Command`. v1-v4 snapshots upcast by rebuilding
+   `pending_by_symbol`, `expiry_schedule`, `client_orders`, and `position_holders` from orders and
+   accounts and computing idempotency fingerprints from legacy stored commands.
 5. **openraft:** pinned minor; upgrade is an explicit bit with a cluster upgrade drill.
 6. **Projections:** every schema change ships with a rebuild test from `seq 0`.
 

@@ -29,6 +29,11 @@ pub struct NodeMetrics {
     pub orders_cancelled: AtomicU64,
     pub protective_orders: AtomicU64,
     pub oco_cancelled: AtomicU64,
+    pub raft_batch_flushes: AtomicU64,
+    pub raft_batch_commands: AtomicU64,
+    pub command_queue_depth: AtomicU64,
+    pub meta_writes: AtomicU64,
+    pub save_committed_calls: AtomicU64,
     rejections: Mutex<BTreeMap<String, u64>>,
 }
 
@@ -120,6 +125,36 @@ impl NodeMetrics {
             "engine_oco_cancelled_total {}",
             self.oco_cancelled.load(Ordering::Relaxed)
         );
+        let _ = writeln!(out, "# TYPE raft_batch_flushes_total counter");
+        let _ = writeln!(
+            out,
+            "raft_batch_flushes_total {}",
+            self.raft_batch_flushes.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE raft_batch_commands_total counter");
+        let _ = writeln!(
+            out,
+            "raft_batch_commands_total {}",
+            self.raft_batch_commands.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE command_queue_depth gauge");
+        let _ = writeln!(
+            out,
+            "command_queue_depth {}",
+            self.command_queue_depth.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE meta_writes_total counter");
+        let _ = writeln!(
+            out,
+            "meta_writes_total {}",
+            self.meta_writes.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE save_committed_calls_total counter");
+        let _ = writeln!(
+            out,
+            "save_committed_calls_total {}",
+            self.save_committed_calls.load(Ordering::Relaxed)
+        );
         let _ = writeln!(out, "# TYPE wal_entries gauge");
         let _ = writeln!(
             out,
@@ -202,7 +237,6 @@ impl ApplyObserver for NodeMetrics {
         }
         self.last_seq.store(state.last_seq.get(), Ordering::Relaxed);
         self.raft_last_applied.store(log_index, Ordering::Relaxed);
-        refresh_gauges(self, state);
     }
 }
 
@@ -235,4 +269,108 @@ pub(crate) fn refresh_gauges(metrics: &NodeMetrics, state: &State) {
     metrics
         .protective_orders
         .store(protective as u64, Ordering::Relaxed);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seed::{demo_symbols, quote_bases, synthetic_quote};
+    use relia_core::{
+        apply_command, Command, CommandEnvelope, OrderType, Side, State, TimeInForce,
+        COMMAND_VERSION, MONEY_SCALE,
+    };
+    use relia_types::{
+        AccountId, GroupId, Money, Price, Qty, ShardId, SymbolId, TenantId, Timestamp,
+    };
+
+    #[test]
+    fn on_apply_does_not_refresh_gauges_but_metrics_refresh_does() {
+        let ts = 1_000_000_000u64;
+        let mut state = State::new(ShardId::new(0));
+        for spec in demo_symbols() {
+            assert!(state.add_symbol(spec));
+        }
+        let envelope = |id: &str, key: &str, account_id: Option<AccountId>, payload: Command| {
+            CommandEnvelope {
+                v: COMMAND_VERSION,
+                command_id: id.into(),
+                idempotency_key: key.into(),
+                tenant_id: TenantId::new(1),
+                shard_id: ShardId::new(0),
+                account_id,
+                issued_at_micros: ts,
+                payload,
+            }
+        };
+        let open = envelope(
+            "m-open",
+            "m:open",
+            None,
+            Command::OpenAccount {
+                currency: "USD".into(),
+                leverage: 100,
+                group_id: GroupId::new(1),
+            },
+        );
+        let opened = apply_command(&mut state, &open, Timestamp::from_micros(ts), 1);
+        let account_id = opened.response.account_id.unwrap();
+        let deposit = envelope(
+            "m-deposit",
+            "m:deposit",
+            Some(account_id),
+            Command::Deposit {
+                amount: Money::parse("10000.00", MONEY_SCALE).unwrap(),
+                currency: "USD".into(),
+                reference: "test".into(),
+            },
+        );
+        apply_command(&mut state, &deposit, Timestamp::from_micros(ts), 1);
+        let base = quote_bases()
+            .into_iter()
+            .find(|base| base.symbol_id == SymbolId::new(1001))
+            .unwrap();
+        let (bid, ask, source_ts) = synthetic_quote(&base, 1, ts);
+        let quote = envelope(
+            "m-quote",
+            "",
+            None,
+            Command::RecordQuote {
+                symbol_id: SymbolId::new(1001),
+                bid,
+                ask,
+                quote_seq: 1,
+                source_ts_micros: source_ts,
+                accepted: true,
+            },
+        );
+        apply_command(&mut state, &quote, Timestamp::from_micros(ts), 1);
+        let limit = Price::try_new(bid.minor() - 1, 5).unwrap();
+        let pending = envelope(
+            "m-order",
+            "m:order",
+            Some(account_id),
+            Command::PlaceOrderV2 {
+                client_order_id: "m-pending".into(),
+                symbol_id: SymbolId::new(1001),
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                qty: Qty::parse("0.01", 2).unwrap(),
+                limit_price: Some(limit),
+                stop_price: None,
+                sl: None,
+                tp: None,
+                time_in_force: TimeInForce::Gtc,
+                expires_at_micros: None,
+            },
+        );
+        let outcome = apply_command(&mut state, &pending, Timestamp::from_micros(ts), 1);
+        assert!(outcome.response.is_ok());
+
+        let metrics = NodeMetrics::default();
+        metrics.on_apply(&outcome.response, &outcome.events, &state, 1);
+        assert_eq!(metrics.pending_orders.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.orders_open.load(Ordering::Relaxed), 0);
+        refresh_gauges(&metrics, &state);
+        assert_eq!(metrics.pending_orders.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.positions_open.load(Ordering::Relaxed), 0);
+    }
 }

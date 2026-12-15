@@ -1,8 +1,9 @@
 //! Small atomic metadata file for vote, purged pointer, and committed pointer.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +11,14 @@ use crate::error::StoreError;
 
 const META_MAGIC: [u8; 4] = *b"RMET";
 const META_VERSION: u16 = 1;
+const META_V2_MAGIC: [u8; 4] = *b"RM2S";
+const META_V2_VERSION: u16 = 2;
+const META_SLOT_COUNT: usize = 2;
+const META_SLOT_SIZE: usize = 512;
+const META_SLOT_HEADER_LEN: usize = 20;
+const META_SLOT_TRAILER_LEN: usize = 4;
+const META_MAX_PAYLOAD: usize = META_SLOT_SIZE - META_SLOT_HEADER_LEN - META_SLOT_TRAILER_LEN;
+const META_FILE_LEN: usize = META_SLOT_SIZE * META_SLOT_COUNT;
 
 /// Durable Raft metadata persisted outside the append-only log.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,16 +68,34 @@ impl PersistedMeta {
     }
 }
 
-/// Metadata file: `[magic 4][version 2][payload_len 4][postcard payload][crc32c 4]`.
+/// Metadata file: v2 is two fixed 512-byte slots written alternately with pwrite and one fsync.
+///
+/// Slot layout: `[magic 4][version 2][reserved 2][seq 8][payload_len 4][payload][padding][crc32c 4]`.
+/// The CRC covers bytes `4..508` of the slot. Loading also accepts legacy v1 files.
+#[derive(Debug)]
+struct SlotCache {
+    initialized: bool,
+    next_seq: u64,
+    next_slot: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct MetaStore {
     path: PathBuf,
+    cache: Arc<Mutex<SlotCache>>,
 }
 
 impl MetaStore {
     /// Metadata store rooted at `path`.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            cache: Arc::new(Mutex::new(SlotCache {
+                initialized: false,
+                next_seq: 1,
+                next_slot: 0,
+            })),
+        }
     }
 
     /// Load metadata; a missing file is the default state.
@@ -80,52 +107,204 @@ impl MetaStore {
             }
             Err(err) => return Err(err.into()),
         };
+        if bytes.len() >= META_MAGIC.len() && bytes[0..4] == META_MAGIC {
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.initialized = true;
+                cache.next_seq = 1;
+                cache.next_slot = 0;
+            }
+            return load_v1(&bytes);
+        }
         if bytes.len() < 14 {
             return Err(StoreError::CorruptMeta("meta file too short".into()));
         }
-        if bytes[0..4] != META_MAGIC {
-            return Err(StoreError::CorruptMeta("bad meta magic".into()));
-        }
-        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != META_VERSION {
-            return Err(StoreError::UnsupportedVersion(version));
-        }
-        let len = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
-        if bytes.len() != 10 + len + 4 {
+        if bytes.len() != META_FILE_LEN {
             return Err(StoreError::CorruptMeta("meta length mismatch".into()));
         }
-        let crc_offset = 10 + len;
-        let stored = u32::from_le_bytes([
-            bytes[crc_offset],
-            bytes[crc_offset + 1],
-            bytes[crc_offset + 2],
-            bytes[crc_offset + 3],
-        ]);
-        let actual = crc32c::crc32c(&bytes[4..crc_offset]);
-        if stored != actual {
-            return Err(StoreError::CorruptMeta("meta crc mismatch".into()));
+        let mut best: Option<(u64, usize, PersistedMeta)> = None;
+        for index in 0..META_SLOT_COUNT {
+            let start = index * META_SLOT_SIZE;
+            let slot = &bytes[start..start + META_SLOT_SIZE];
+            if let Some((seq, meta)) = decode_slot(slot) {
+                if best
+                    .as_ref()
+                    .map(|(best_seq, _, _)| seq > *best_seq)
+                    .unwrap_or(true)
+                {
+                    best = Some((seq, index, meta));
+                }
+            }
         }
-        postcard::from_bytes(&bytes[10..crc_offset])
-            .map_err(|e| StoreError::CorruptMeta(format!("meta decode: {e}")))
+        match best {
+            Some((seq, index, meta)) => {
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.initialized = true;
+                    cache.next_seq = seq.saturating_add(1);
+                    cache.next_slot = 1 - index;
+                }
+                Ok(meta)
+            }
+            None => Err(StoreError::CorruptMeta("no valid meta slot".into())),
+        }
     }
 
-    /// Atomically write metadata: temp file, fsync, rename, fsync directory.
+    /// Durable metadata write using a dual-slot file, pwrite, and one fsync.
     pub fn store(&self, meta: &PersistedMeta) -> Result<(), StoreError> {
         if let Some(parent) = self.path.parent() {
             seed_dir(parent)?;
         }
         let payload = postcard::to_allocvec(meta)
             .map_err(|e| StoreError::Serialization(format!("meta encode: {e}")))?;
-        let len = u32::try_from(payload.len())
-            .map_err(|_| StoreError::Serialization("meta payload too large".into()))?;
-        let mut bytes = Vec::with_capacity(10 + payload.len() + 4);
-        bytes.extend_from_slice(&META_MAGIC);
-        bytes.extend_from_slice(&META_VERSION.to_le_bytes());
-        bytes.extend_from_slice(&len.to_le_bytes());
-        bytes.extend_from_slice(&payload);
-        let crc = crc32c::crc32c(&bytes[4..]);
-        bytes.extend_from_slice(&crc.to_le_bytes());
-        atomic_write(&self.path, &bytes)
+        if payload.len() > META_MAX_PAYLOAD {
+            return Err(StoreError::Serialization("meta payload too large".into()));
+        }
+        let (seq, slot_index) = {
+            let mut cache = self
+                .cache
+                .lock()
+                .map_err(|_| StoreError::Io(std::io::Error::other("meta cache poisoned")))?;
+            if !cache.initialized {
+                let (next_seq, next_slot) = next_slot(&self.path)?;
+                cache.next_seq = next_seq;
+                cache.next_slot = next_slot;
+                cache.initialized = true;
+            }
+            (cache.next_seq, cache.next_slot)
+        };
+        let slot = encode_slot(seq, &payload)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.path)?;
+        if file.metadata()?.len() != META_FILE_LEN as u64 {
+            file.set_len(0)?;
+            file.set_len(META_FILE_LEN as u64)?;
+        }
+        pwrite_all(&file, (slot_index * META_SLOT_SIZE) as u64, &slot)?;
+        file.sync_all()?;
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.next_seq = seq.saturating_add(1);
+            cache.next_slot = 1 - slot_index;
+        }
+        Ok(())
+    }
+}
+
+fn load_v1(bytes: &[u8]) -> Result<PersistedMeta, StoreError> {
+    if bytes.len() < 14 {
+        return Err(StoreError::CorruptMeta("meta file too short".into()));
+    }
+    if bytes[0..4] != META_MAGIC {
+        return Err(StoreError::CorruptMeta("bad meta magic".into()));
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != META_VERSION {
+        return Err(StoreError::UnsupportedVersion(version));
+    }
+    let len = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
+    if bytes.len() != 10 + len + 4 {
+        return Err(StoreError::CorruptMeta("meta length mismatch".into()));
+    }
+    let crc_offset = 10 + len;
+    let stored = u32::from_le_bytes([
+        bytes[crc_offset],
+        bytes[crc_offset + 1],
+        bytes[crc_offset + 2],
+        bytes[crc_offset + 3],
+    ]);
+    let actual = crc32c::crc32c(&bytes[4..crc_offset]);
+    if stored != actual {
+        return Err(StoreError::CorruptMeta("meta crc mismatch".into()));
+    }
+    postcard::from_bytes(&bytes[10..crc_offset])
+        .map_err(|e| StoreError::CorruptMeta(format!("meta decode: {e}")))
+}
+
+fn encode_slot(seq: u64, payload: &[u8]) -> Result<[u8; META_SLOT_SIZE], StoreError> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| StoreError::Serialization("meta payload too large".into()))?;
+    if payload.len() > META_MAX_PAYLOAD {
+        return Err(StoreError::Serialization("meta payload too large".into()));
+    }
+    let mut slot = [0u8; META_SLOT_SIZE];
+    slot[0..4].copy_from_slice(&META_V2_MAGIC);
+    slot[4..6].copy_from_slice(&META_V2_VERSION.to_le_bytes());
+    slot[8..16].copy_from_slice(&seq.to_le_bytes());
+    slot[16..20].copy_from_slice(&len.to_le_bytes());
+    slot[META_SLOT_HEADER_LEN..META_SLOT_HEADER_LEN + payload.len()].copy_from_slice(payload);
+    let crc_start = META_SLOT_SIZE - META_SLOT_TRAILER_LEN;
+    let crc = crc32c::crc32c(&slot[4..crc_start]);
+    slot[crc_start..].copy_from_slice(&crc.to_le_bytes());
+    Ok(slot)
+}
+
+fn decode_slot(slot: &[u8]) -> Option<(u64, PersistedMeta)> {
+    if slot.len() != META_SLOT_SIZE || slot[0..4] != META_V2_MAGIC {
+        return None;
+    }
+    let version = u16::from_le_bytes([slot[4], slot[5]]);
+    if version != META_V2_VERSION {
+        return None;
+    }
+    let seq = u64::from_le_bytes(slot[8..16].try_into().ok()?);
+    let len = u32::from_le_bytes(slot[16..20].try_into().ok()?) as usize;
+    if len > META_MAX_PAYLOAD {
+        return None;
+    }
+    let crc_start = META_SLOT_SIZE - META_SLOT_TRAILER_LEN;
+    let stored = u32::from_le_bytes(slot[crc_start..].try_into().ok()?);
+    let actual = crc32c::crc32c(&slot[4..crc_start]);
+    if stored != actual {
+        return None;
+    }
+    let meta =
+        postcard::from_bytes(&slot[META_SLOT_HEADER_LEN..META_SLOT_HEADER_LEN + len]).ok()?;
+    Some((seq, meta))
+}
+
+fn next_slot(path: &Path) -> Result<(u64, usize), StoreError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((1, 0)),
+        Err(err) => return Err(err.into()),
+    };
+    if bytes.len() == META_FILE_LEN {
+        let mut best: Option<(u64, usize)> = None;
+        for index in 0..META_SLOT_COUNT {
+            let start = index * META_SLOT_SIZE;
+            let slot = &bytes[start..start + META_SLOT_SIZE];
+            if let Some((seq, _)) = decode_slot(slot) {
+                if best
+                    .as_ref()
+                    .map(|(best_seq, _)| seq > *best_seq)
+                    .unwrap_or(true)
+                {
+                    best = Some((seq, index));
+                }
+            }
+        }
+        if let Some((seq, index)) = best {
+            return Ok((seq.saturating_add(1), 1 - index));
+        }
+    }
+    Ok((1, 0))
+}
+
+pub(crate) fn pwrite_all(file: &File, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(bytes, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut clone = file.try_clone()?;
+        clone.seek(SeekFrom::Start(offset))?;
+        clone.write_all(bytes)?;
+        Ok(())
     }
 }
 
@@ -193,5 +372,66 @@ mod tests {
         bytes[12] ^= 0xff;
         fs::write(&path, bytes).unwrap();
         assert!(matches!(store.load(), Err(StoreError::CorruptMeta(_))));
+    }
+
+    #[test]
+    fn meta_v2_recovers_older_slot_and_rejects_both_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.meta");
+        let store = MetaStore::new(&path);
+        let mut first = PersistedMeta::default();
+        first.set_vote(1, 1, true);
+        store.store(&first).unwrap();
+        let mut second = first.clone();
+        second.set_committed(9, 2);
+        store.store(&second).unwrap();
+        assert_eq!(store.load().unwrap(), second);
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), META_FILE_LEN);
+        // Newest write alternates into slot 1.
+        assert_eq!(&bytes[META_SLOT_SIZE..META_SLOT_SIZE + 4], &META_V2_MAGIC);
+
+        // Corrupt newest slot: loader falls back to the previous valid slot.
+        let mut corrupt_newest = bytes.clone();
+        corrupt_newest[META_SLOT_SIZE + 30] ^= 0xff;
+        fs::write(&path, &corrupt_newest).unwrap();
+        assert_eq!(store.load().unwrap(), first);
+
+        // A clean write after recovery targets the invalid slot and keeps the valid one.
+        store.store(&second).unwrap();
+        assert_eq!(store.load().unwrap(), second);
+
+        // Corrupt both slots: fail closed.
+        let mut corrupt_both = fs::read(&path).unwrap();
+        corrupt_both[30] ^= 0xff;
+        corrupt_both[META_SLOT_SIZE + 30] ^= 0xff;
+        fs::write(&path, &corrupt_both).unwrap();
+        assert!(matches!(store.load(), Err(StoreError::CorruptMeta(_))));
+    }
+
+    #[test]
+    fn meta_loads_legacy_v1_and_upgrades_to_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.meta");
+        let store = MetaStore::new(&path);
+        let mut legacy = PersistedMeta::default();
+        legacy.set_vote(4, 1, false);
+        legacy.set_committed(5, 2);
+        let payload = postcard::to_allocvec(&legacy).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&META_MAGIC);
+        bytes.extend_from_slice(&META_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        let crc = crc32c::crc32c(&bytes[4..]);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(store.load().unwrap(), legacy);
+
+        let mut upgraded = legacy.clone();
+        upgraded.set_committed(10, 3);
+        store.store(&upgraded).unwrap();
+        assert_eq!(store.load().unwrap(), upgraded);
+        assert_eq!(fs::read(&path).unwrap().len(), META_FILE_LEN);
     }
 }

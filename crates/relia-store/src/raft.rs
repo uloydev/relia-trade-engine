@@ -99,6 +99,15 @@ struct LogInner {
     wal: Wal,
     meta_store: MetaStore,
     meta: PersistedMeta,
+    meta_writes: u64,
+    save_committed_calls: u64,
+}
+
+fn persist_meta(inner: &mut LogInner) -> Result<(), StoreError> {
+    let meta = inner.meta.clone();
+    inner.meta_store.store(&meta)?;
+    inner.meta_writes = inner.meta_writes.saturating_add(1);
+    Ok(())
 }
 
 /// Durable openraft log store backed by the framed WAL.
@@ -121,6 +130,8 @@ impl WalLogStore {
                 wal,
                 meta_store,
                 meta,
+                meta_writes: 0,
+                save_committed_calls: 0,
             })),
             shard_id,
         })
@@ -155,6 +166,16 @@ impl WalLogStore {
     /// Directory-independent low-level read used by tests and tooling.
     pub fn read_range(&self, start: u64, end: u64) -> Result<Vec<WalEntry>, StoreError> {
         Ok(lock(&self.inner)?.wal.read_range(start, end))
+    }
+
+    /// Number of durable metadata file writes performed by this process.
+    pub fn meta_write_count(&self) -> Result<u64, StoreError> {
+        Ok(lock(&self.inner)?.meta_writes)
+    }
+
+    /// Number of `save_committed` calls received from openraft.
+    pub fn save_committed_call_count(&self) -> Result<u64, StoreError> {
+        Ok(lock(&self.inner)?.save_committed_calls)
     }
 }
 
@@ -206,14 +227,15 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
     async fn save_vote(&mut self, vote: &Vote<u64>) -> Result<(), StorageError<u64>> {
         let mut inner =
             lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Vote, ErrorVerb::Write))?;
+        let changed = inner.meta.vote()
+            != Some((vote.leader_id.term, vote.leader_id.node_id, vote.committed));
+        if !changed {
+            return Ok(());
+        }
         inner
             .meta
             .set_vote(vote.leader_id.term, vote.leader_id.node_id, vote.committed);
-        let meta = inner.meta.clone();
-        inner
-            .meta_store
-            .store(&meta)
-            .map_err(|e| storage_io(e, ErrorSubject::Vote, ErrorVerb::Write))
+        persist_meta(&mut inner).map_err(|e| storage_io(e, ErrorSubject::Vote, ErrorVerb::Write))
     }
 
     async fn read_vote(&mut self) -> Result<Option<Vote<u64>>, StorageError<u64>> {
@@ -231,6 +253,17 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
     ) -> Result<(), StorageError<u64>> {
         let mut inner =
             lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))?;
+        inner.save_committed_calls = inner.save_committed_calls.saturating_add(1);
+        let changed = match committed {
+            Some(log_id) => {
+                inner.meta.committed_index != Some(log_id.index)
+                    || inner.meta.committed_term != Some(log_id.leader_id.term)
+            }
+            None => inner.meta.committed_index.is_some() || inner.meta.committed_term.is_some(),
+        };
+        if !changed {
+            return Ok(());
+        }
         match committed {
             Some(log_id) => inner
                 .meta
@@ -240,11 +273,7 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
                 inner.meta.committed_term = None;
             }
         }
-        let meta = inner.meta.clone();
-        inner
-            .meta_store
-            .store(&meta)
-            .map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))
+        persist_meta(&mut inner).map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))
     }
 
     async fn read_committed(&mut self) -> Result<Option<LogId<u64>>, StorageError<u64>> {
@@ -309,14 +338,14 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
             .wal
             .purge_upto(Seq::new(log_id.index))
             .map_err(|e| storage_io(e, ErrorSubject::Log(log_id), ErrorVerb::Delete))?;
+        let changed = inner.meta.last_purged() != Some((log_id.index, log_id.leader_id.term));
+        if !changed {
+            return Ok(());
+        }
         inner
             .meta
             .set_last_purged(log_id.index, log_id.leader_id.term);
-        let meta = inner.meta.clone();
-        inner
-            .meta_store
-            .store(&meta)
-            .map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))
+        persist_meta(&mut inner).map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))
     }
 }
 
@@ -618,6 +647,30 @@ mod tests {
         let entries = reopened.try_get_log_entries(1..3).await.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].log_id, log_id_from_parts(2, 4));
+    }
+
+    #[tokio::test]
+    async fn save_committed_dedupes_unchanged_metadata_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WalLogStore::open(dir.path(), 0).unwrap();
+        assert_eq!(store.save_committed_call_count().unwrap(), 0);
+        assert_eq!(store.meta_write_count().unwrap(), 0);
+
+        let first = log_id_from_parts(1, 1);
+        store.save_committed(Some(first)).await.unwrap();
+        store.save_committed(Some(first)).await.unwrap();
+        store.save_committed(None).await.unwrap();
+        store.save_committed(None).await.unwrap();
+        assert_eq!(store.save_committed_call_count().unwrap(), 4);
+        assert_eq!(store.meta_write_count().unwrap(), 2);
+        assert_eq!(store.read_committed().await.unwrap(), None);
+
+        let second = log_id_from_parts(2, 1);
+        store.save_committed(Some(second)).await.unwrap();
+        store.save_committed(Some(second)).await.unwrap();
+        assert_eq!(store.save_committed_call_count().unwrap(), 6);
+        assert_eq!(store.meta_write_count().unwrap(), 3);
+        assert_eq!(store.read_committed().await.unwrap(), Some(second));
     }
 
     #[tokio::test]

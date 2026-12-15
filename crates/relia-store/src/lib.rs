@@ -11,7 +11,8 @@ mod snapshot;
 mod wal;
 
 pub use core_state::{
-    state_hash, ApplyObserver, CoreStateMachine, LogCommand, LOG_COMMAND_VERSION,
+    state_hash, ApplyObserver, CoreStateMachine, LogBatch, LogBatchItem, LogCommand, LogPayload,
+    LOG_BATCH_VERSION, LOG_COMMAND_VERSION,
 };
 pub use error::StoreError;
 pub use meta::{MetaStore, PersistedMeta};

@@ -126,6 +126,14 @@ pub enum Command {
 }
 
 impl Command {
+    /// Deterministic semantic fingerprint used for idempotency conflict detection.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        match postcard::to_allocvec(self) {
+            Ok(bytes) => *blake3::hash(&bytes).as_bytes(),
+            Err(_) => *blake3::hash(b"relia-command-serialize-error").as_bytes(),
+        }
+    }
+
     /// Command type name from `docs/26`.
     pub const fn type_name(&self) -> &'static str {
         match self {

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use openraft::storage::RaftStateMachine;
 use openraft::{
@@ -13,9 +13,9 @@ use openraft::{
 use std::collections::BTreeMap;
 
 use relia_core::{
-    apply_command, Account, Challenge, CommandEnvelope, CommandResponse, Deal, EventEnvelope,
-    IdempotencyRecord, LedgerTransaction, Order, OrderState, OrderType, QuoteState, RiskConfig,
-    Side, State, SymbolSpec, TimeInForce, TradingCalendar, CORE_SCHEMA_VERSION,
+    apply_command, Account, Challenge, Command, CommandEnvelope, CommandResponse, Deal,
+    EventEnvelope, IdempotencyRecord, LedgerTransaction, Order, OrderState, OrderType, QuoteState,
+    RiskConfig, Side, State, SymbolSpec, TimeInForce, TradingCalendar, CORE_SCHEMA_VERSION,
 };
 use relia_types::{
     AccountId, ChallengeId, DealId, ErrorCode, Money, OrderId, Price, Qty, Seq, ShardId, SymbolId,
@@ -63,6 +63,76 @@ impl LogCommand {
     pub fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
         postcard::from_bytes(bytes)
             .map_err(|e| StoreError::Serialization(format!("log command decode: {e}")))
+    }
+}
+
+/// Current batched log payload version.
+pub const LOG_BATCH_VERSION: u16 = 2;
+
+/// One command item inside a v2 log batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogBatchItem {
+    pub ts_micros: u64,
+    pub command: CommandEnvelope,
+}
+
+/// Payload stored inside a command WAL frame for a multi-command group commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogBatch {
+    pub v: u16,
+    pub items: Vec<LogBatchItem>,
+}
+
+impl LogBatch {
+    /// Construct a version-2 log batch.
+    pub fn new(items: Vec<LogBatchItem>) -> Self {
+        Self {
+            v: LOG_BATCH_VERSION,
+            items,
+        }
+    }
+
+    /// Encode for an openraft normal entry.
+    pub fn encode(&self) -> Result<Vec<u8>, StoreError> {
+        postcard::to_allocvec(self)
+            .map_err(|e| StoreError::Serialization(format!("log batch encode: {e}")))
+    }
+
+    /// Decode from an openraft normal entry payload.
+    pub fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
+        let batch: Self = postcard::from_bytes(bytes)
+            .map_err(|e| StoreError::Serialization(format!("log batch decode: {e}")))?;
+        if batch.v != LOG_BATCH_VERSION {
+            return Err(StoreError::Serialization(format!(
+                "unsupported log batch version {}",
+                batch.v
+            )));
+        }
+        Ok(batch)
+    }
+}
+
+/// Version-dispatched decoded log payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogPayload {
+    V1(Box<LogCommand>),
+    V2(LogBatch),
+}
+
+impl LogPayload {
+    /// Decode either a v1 single-command payload or a v2 batch payload.
+    pub fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
+        let (version, _) = postcard::take_from_bytes::<u16>(bytes)
+            .map_err(|e| StoreError::Serialization(format!("log payload decode: {e}")))?;
+        match version {
+            LOG_COMMAND_VERSION => {
+                LogCommand::decode(bytes).map(|record| LogPayload::V1(Box::new(record)))
+            }
+            LOG_BATCH_VERSION => LogBatch::decode(bytes).map(LogPayload::V2),
+            other => Err(StoreError::Serialization(format!(
+                "unsupported log payload version {other}"
+            ))),
+        }
     }
 }
 
@@ -143,6 +213,32 @@ struct DealV1 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct IdempotencyRecordV4 {
+    tenant_id: relia_types::TenantId,
+    account_id: Option<AccountId>,
+    command: Command,
+    response: CommandResponse,
+}
+
+fn upcast_idempotency(
+    old: BTreeMap<String, IdempotencyRecordV4>,
+) -> BTreeMap<String, IdempotencyRecord> {
+    old.into_iter()
+        .map(|(key, record)| {
+            (
+                key,
+                IdempotencyRecord {
+                    tenant_id: record.tenant_id,
+                    account_id: record.account_id,
+                    command_fingerprint: record.command.fingerprint(),
+                    response: record.response,
+                },
+            )
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StateV1 {
     schema_version: u32,
     shard_id: ShardId,
@@ -158,7 +254,7 @@ struct StateV1 {
     orders: BTreeMap<OrderId, OrderV1>,
     deals: BTreeMap<DealId, DealV1>,
     ledger: Vec<LedgerTransaction>,
-    idempotency: BTreeMap<String, IdempotencyRecord>,
+    idempotency: BTreeMap<String, IdempotencyRecordV4>,
     challenges: BTreeMap<ChallengeId, Challenge>,
     risk: RiskConfig,
 }
@@ -209,7 +305,7 @@ struct StateV2 {
     orders: BTreeMap<OrderId, OrderV2>,
     deals: BTreeMap<DealId, Deal>,
     ledger: Vec<LedgerTransaction>,
-    idempotency: BTreeMap<String, IdempotencyRecord>,
+    idempotency: BTreeMap<String, IdempotencyRecordV4>,
     challenges: BTreeMap<ChallengeId, Challenge>,
     risk: RiskConfig,
     pending_by_symbol: BTreeMap<SymbolId, std::collections::BTreeSet<OrderId>>,
@@ -273,13 +369,142 @@ impl StateV2 {
             orders,
             deals: self.deals,
             ledger: self.ledger,
-            idempotency: self.idempotency,
+            idempotency: upcast_idempotency(self.idempotency),
             challenges: self.challenges,
             risk: self.risk,
             pending_by_symbol: self.pending_by_symbol,
             expiry_schedule: self.expiry_schedule,
+            client_orders: BTreeMap::new(),
+            position_holders: BTreeMap::new(),
         };
         state.rebuild_pending_indexes();
+        state.rebuild_client_order_index();
+        state.rebuild_position_holders();
+        state
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StateV3 {
+    schema_version: u32,
+    shard_id: ShardId,
+    last_seq: Seq,
+    next_account_id: u64,
+    next_order_id: u64,
+    next_deal_id: u64,
+    next_ledger_id: u64,
+    next_challenge_id: u64,
+    accounts: BTreeMap<AccountId, Account>,
+    symbols: BTreeMap<SymbolId, SymbolSpec>,
+    quotes: BTreeMap<SymbolId, QuoteState>,
+    orders: BTreeMap<OrderId, Order>,
+    deals: BTreeMap<DealId, Deal>,
+    ledger: Vec<LedgerTransaction>,
+    idempotency: BTreeMap<String, IdempotencyRecordV4>,
+    challenges: BTreeMap<ChallengeId, Challenge>,
+    risk: RiskConfig,
+    pending_by_symbol: BTreeMap<SymbolId, std::collections::BTreeSet<OrderId>>,
+    expiry_schedule: BTreeMap<Timestamp, std::collections::BTreeSet<OrderId>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CoreStateDataV3 {
+    last_applied: Option<LogId<u64>>,
+    last_membership: StoredMembership<u64, BasicNode>,
+    state: StateV3,
+}
+
+impl StateV3 {
+    fn upcast(self) -> State {
+        let mut state = State {
+            schema_version: CORE_SCHEMA_VERSION,
+            shard_id: self.shard_id,
+            last_seq: self.last_seq,
+            next_account_id: self.next_account_id,
+            next_order_id: self.next_order_id,
+            next_deal_id: self.next_deal_id,
+            next_ledger_id: self.next_ledger_id,
+            next_challenge_id: self.next_challenge_id,
+            accounts: self.accounts,
+            symbols: self.symbols,
+            quotes: self.quotes,
+            orders: self.orders,
+            deals: self.deals,
+            ledger: self.ledger,
+            idempotency: upcast_idempotency(self.idempotency),
+            challenges: self.challenges,
+            risk: self.risk,
+            pending_by_symbol: self.pending_by_symbol,
+            expiry_schedule: self.expiry_schedule,
+            client_orders: BTreeMap::new(),
+            position_holders: BTreeMap::new(),
+        };
+        state.rebuild_pending_indexes();
+        state.rebuild_client_order_index();
+        state.rebuild_position_holders();
+        state
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StateV4 {
+    schema_version: u32,
+    shard_id: ShardId,
+    last_seq: Seq,
+    next_account_id: u64,
+    next_order_id: u64,
+    next_deal_id: u64,
+    next_ledger_id: u64,
+    next_challenge_id: u64,
+    accounts: BTreeMap<AccountId, Account>,
+    symbols: BTreeMap<SymbolId, SymbolSpec>,
+    quotes: BTreeMap<SymbolId, QuoteState>,
+    orders: BTreeMap<OrderId, Order>,
+    deals: BTreeMap<DealId, Deal>,
+    ledger: Vec<LedgerTransaction>,
+    idempotency: BTreeMap<String, IdempotencyRecordV4>,
+    challenges: BTreeMap<ChallengeId, Challenge>,
+    risk: RiskConfig,
+    pending_by_symbol: BTreeMap<SymbolId, std::collections::BTreeSet<OrderId>>,
+    expiry_schedule: BTreeMap<Timestamp, std::collections::BTreeSet<OrderId>>,
+    client_orders: BTreeMap<AccountId, BTreeMap<String, OrderId>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CoreStateDataV4 {
+    last_applied: Option<LogId<u64>>,
+    last_membership: StoredMembership<u64, BasicNode>,
+    state: StateV4,
+}
+
+impl StateV4 {
+    fn upcast(self) -> State {
+        let mut state = State {
+            schema_version: CORE_SCHEMA_VERSION,
+            shard_id: self.shard_id,
+            last_seq: self.last_seq,
+            next_account_id: self.next_account_id,
+            next_order_id: self.next_order_id,
+            next_deal_id: self.next_deal_id,
+            next_ledger_id: self.next_ledger_id,
+            next_challenge_id: self.next_challenge_id,
+            accounts: self.accounts,
+            symbols: self.symbols,
+            quotes: self.quotes,
+            orders: self.orders,
+            deals: self.deals,
+            ledger: self.ledger,
+            idempotency: upcast_idempotency(self.idempotency),
+            challenges: self.challenges,
+            risk: self.risk,
+            pending_by_symbol: self.pending_by_symbol,
+            expiry_schedule: self.expiry_schedule,
+            client_orders: self.client_orders,
+            position_holders: BTreeMap::new(),
+        };
+        state.rebuild_pending_indexes();
+        state.rebuild_client_order_index();
+        state.rebuild_position_holders();
         state
     }
 }
@@ -389,13 +614,17 @@ impl StateV1 {
             orders,
             deals,
             ledger: self.ledger,
-            idempotency: self.idempotency,
+            idempotency: upcast_idempotency(self.idempotency),
             challenges: self.challenges,
             risk: self.risk,
             pending_by_symbol: BTreeMap::new(),
             expiry_schedule: BTreeMap::new(),
+            client_orders: BTreeMap::new(),
+            position_holders: BTreeMap::new(),
         };
         state.rebuild_pending_indexes();
+        state.rebuild_client_order_index();
+        state.rebuild_position_holders();
         state
     }
 }
@@ -411,7 +640,6 @@ struct CoreInner {
 #[derive(Clone)]
 pub struct CoreStateMachine {
     inner: Arc<Mutex<CoreInner>>,
-    view: Arc<RwLock<Arc<State>>>,
 }
 
 impl fmt::Debug for CoreStateMachine {
@@ -455,7 +683,7 @@ fn decode_state_data(body: &[u8]) -> Result<CoreStateData, StoreError> {
         .map_err(|e| StoreError::CorruptSnapshot(format!("core state decode: {e}")))
 }
 
-fn legacy_state_hash(state: &StateV1) -> Result<String, StoreError> {
+fn legacy_state_hash<T: Serialize>(state: &T) -> Result<String, StoreError> {
     let bytes = postcard::to_allocvec(state)
         .map_err(|e| StoreError::Serialization(format!("legacy state encode: {e}")))?;
     Ok(format!("blake3:{}", blake3::hash(&bytes).to_hex()))
@@ -495,7 +723,33 @@ fn decode_state_data_version(
                 Some(hash),
             ))
         }
-        3 => Ok((decode_state_data(body)?, None)),
+        3 => {
+            let legacy: CoreStateDataV3 = postcard::from_bytes(body)
+                .map_err(|e| StoreError::CorruptSnapshot(format!("v3 core state decode: {e}")))?;
+            let hash = legacy_state_hash(&legacy.state)?;
+            Ok((
+                CoreStateData {
+                    last_applied: legacy.last_applied,
+                    last_membership: legacy.last_membership,
+                    state: legacy.state.upcast(),
+                },
+                Some(hash),
+            ))
+        }
+        4 => {
+            let legacy: CoreStateDataV4 = postcard::from_bytes(body)
+                .map_err(|e| StoreError::CorruptSnapshot(format!("v4 core state decode: {e}")))?;
+            let hash = legacy_state_hash(&legacy.state)?;
+            Ok((
+                CoreStateData {
+                    last_applied: legacy.last_applied,
+                    last_membership: legacy.last_membership,
+                    state: legacy.state.upcast(),
+                },
+                Some(hash),
+            ))
+        }
+        5 => Ok((decode_state_data(body)?, None)),
         other => Err(StoreError::CorruptSnapshot(format!(
             "unsupported core schema version {other}"
         ))),
@@ -505,6 +759,20 @@ fn decode_state_data_version(
 fn decode_state_data_compat(body: &[u8]) -> Result<CoreStateData, StoreError> {
     if let Ok(data) = decode_state_data(body) {
         return Ok(data);
+    }
+    if let Ok(legacy_v4) = postcard::from_bytes::<CoreStateDataV4>(body) {
+        return Ok(CoreStateData {
+            last_applied: legacy_v4.last_applied,
+            last_membership: legacy_v4.last_membership,
+            state: legacy_v4.state.upcast(),
+        });
+    }
+    if let Ok(legacy_v3) = postcard::from_bytes::<CoreStateDataV3>(body) {
+        return Ok(CoreStateData {
+            last_applied: legacy_v3.last_applied,
+            last_membership: legacy_v3.last_membership,
+            state: legacy_v3.state.upcast(),
+        });
     }
     if let Ok(legacy_v2) = postcard::from_bytes::<CoreStateDataV2>(body) {
         return Ok(CoreStateData {
@@ -563,7 +831,6 @@ impl CoreStateMachine {
                 state: initial_state,
             },
         };
-        let view = Arc::new(data.state.clone());
         Ok(Self {
             inner: Arc::new(Mutex::new(CoreInner {
                 data,
@@ -571,31 +838,27 @@ impl CoreStateMachine {
                 shard_id,
                 observer,
             })),
-            view: Arc::new(RwLock::new(view)),
         })
     }
 
-    /// Immutable state snapshot published after the latest apply or snapshot install.
+    /// Immutable state snapshot cloned on demand for tests and snapshot paths.
     pub fn snapshot_view(&self) -> Arc<State> {
-        match self.view.read() {
-            Ok(guard) => Arc::clone(&guard),
-            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        match self.inner.lock() {
+            Ok(guard) => Arc::new(guard.data.state.clone()),
+            Err(poisoned) => Arc::new(poisoned.into_inner().data.state.clone()),
         }
+    }
+
+    /// Run a non-async read closure against the live state without cloning it.
+    pub fn with_state<R>(&self, f: impl FnOnce(&State) -> R) -> Result<R, StoreError> {
+        let inner = lock(&self.inner)?;
+        Ok(f(&inner.data.state))
     }
 
     /// Last applied log id and membership.
     pub fn applied(&self) -> Result<AppliedState, StoreError> {
         let inner = lock(&self.inner)?;
         Ok((inner.data.last_applied, inner.data.last_membership.clone()))
-    }
-
-    fn publish(&self, state: &State) -> Result<(), StoreError> {
-        let mut view = self
-            .view
-            .write()
-            .map_err(|_| StoreError::Io(std::io::Error::other("snapshot view poisoned")))?;
-        *view = Arc::new(state.clone());
-        Ok(())
     }
 }
 
@@ -616,6 +879,7 @@ impl RaftStateMachine<ReliaRaftConfig> for CoreStateMachine {
         let mut inner = lock(&self.inner)
             .map_err(|e| storage_io(e, ErrorSubject::StateMachine, ErrorVerb::Write))?;
         let mut responses = Vec::new();
+        let observer = inner.observer.clone();
         for entry in entries {
             let log_id = entry.log_id;
             let expected = inner
@@ -640,51 +904,93 @@ impl RaftStateMachine<ReliaRaftConfig> for CoreStateMachine {
                         StoredMembership::new(Some(log_id), membership.clone());
                     Vec::new()
                 }
-                EntryPayload::Normal(data) => {
-                    let log_command = LogCommand::decode(data).map_err(|e| {
-                        storage_io(e, ErrorSubject::Apply(log_id), ErrorVerb::Write)
-                    })?;
-                    if log_command.v != LOG_COMMAND_VERSION {
-                        return Err(storage_io(
-                            StoreError::Serialization(format!(
-                                "unsupported log command version {}",
-                                log_command.v
-                            )),
-                            ErrorSubject::Apply(log_id),
-                            ErrorVerb::Write,
-                        ));
-                    }
-                    let outcome = apply_command(
-                        &mut inner.data.state,
-                        &log_command.command,
-                        Timestamp::from_micros(log_command.ts_micros),
-                        log_id.leader_id.term,
-                    );
-                    let encoded = postcard::to_allocvec(&outcome.response).map_err(|e| {
-                        storage_io(
-                            StoreError::Serialization(format!("response encode: {e}")),
-                            ErrorSubject::Apply(log_id),
-                            ErrorVerb::Write,
-                        )
-                    })?;
-                    if let Some(observer) = inner.observer.clone() {
-                        observer.on_apply(
-                            &outcome.response,
-                            &outcome.events,
-                            &inner.data.state,
-                            log_id.index,
+                EntryPayload::Normal(data) => match LogPayload::decode(data)
+                    .map_err(|e| storage_io(e, ErrorSubject::Apply(log_id), ErrorVerb::Write))?
+                {
+                    LogPayload::V1(log_command) => {
+                        if log_command.v != LOG_COMMAND_VERSION {
+                            return Err(storage_io(
+                                StoreError::Serialization(format!(
+                                    "unsupported log command version {}",
+                                    log_command.v
+                                )),
+                                ErrorSubject::Apply(log_id),
+                                ErrorVerb::Write,
+                            ));
+                        }
+                        let outcome = apply_command(
+                            &mut inner.data.state,
+                            &log_command.command,
+                            Timestamp::from_micros(log_command.ts_micros),
+                            log_id.leader_id.term,
                         );
+                        let encoded = postcard::to_allocvec(&outcome.response).map_err(|e| {
+                            storage_io(
+                                StoreError::Serialization(format!("response encode: {e}")),
+                                ErrorSubject::Apply(log_id),
+                                ErrorVerb::Write,
+                            )
+                        })?;
+                        if let Some(observer) = &observer {
+                            observer.on_apply(
+                                &outcome.response,
+                                &outcome.events,
+                                &inner.data.state,
+                                log_id.index,
+                            );
+                        }
+                        encoded
                     }
-                    encoded
-                }
+                    LogPayload::V2(batch) => {
+                        if batch.v != LOG_BATCH_VERSION {
+                            return Err(storage_io(
+                                StoreError::Serialization(format!(
+                                    "unsupported log batch version {}",
+                                    batch.v
+                                )),
+                                ErrorSubject::Apply(log_id),
+                                ErrorVerb::Write,
+                            ));
+                        }
+                        if batch.items.is_empty() {
+                            return Err(storage_io(
+                                StoreError::Serialization("empty log batch".into()),
+                                ErrorSubject::Apply(log_id),
+                                ErrorVerb::Write,
+                            ));
+                        }
+                        let mut batch_responses = Vec::with_capacity(batch.items.len());
+                        for item in &batch.items {
+                            let outcome = apply_command(
+                                &mut inner.data.state,
+                                &item.command,
+                                Timestamp::from_micros(item.ts_micros),
+                                log_id.leader_id.term,
+                            );
+                            if let Some(observer) = &observer {
+                                observer.on_apply(
+                                    &outcome.response,
+                                    &outcome.events,
+                                    &inner.data.state,
+                                    log_id.index,
+                                );
+                            }
+                            batch_responses.push(outcome.response);
+                        }
+                        postcard::to_allocvec(&batch_responses).map_err(|e| {
+                            storage_io(
+                                StoreError::Serialization(format!("batch response encode: {e}")),
+                                ErrorSubject::Apply(log_id),
+                                ErrorVerb::Write,
+                            )
+                        })?
+                    }
+                },
             };
             inner.data.last_applied = Some(log_id);
             responses.push(response);
         }
-        let state = inner.data.state.clone();
         drop(inner);
-        self.publish(&state)
-            .map_err(|e| storage_io(e, ErrorSubject::StateMachine, ErrorVerb::Write))?;
         Ok(responses)
     }
 
@@ -726,10 +1032,7 @@ impl RaftStateMachine<ReliaRaftConfig> for CoreStateMachine {
             .write(manifest, &stored_body)
             .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Write))?;
         inner.data = data;
-        let state = inner.data.state.clone();
         drop(inner);
-        self.publish(&state)
-            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Write))?;
         Ok(())
     }
 
@@ -1036,7 +1339,7 @@ mod tests {
             orders,
             deals,
             ledger: state.ledger.clone(),
-            idempotency: state.idempotency.clone(),
+            idempotency: BTreeMap::new(),
             challenges: state.challenges.clone(),
             risk: state.risk.clone(),
         }
@@ -1120,7 +1423,7 @@ mod tests {
 
         let mut sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
         let restored = sm.snapshot_view();
-        assert_eq!(restored.schema_version, 3);
+        assert_eq!(restored.schema_version, 5);
         assert_eq!(restored.accounts.len(), 1);
         let spec = &restored.symbols[&SymbolId::new(1001)];
         assert!(spec.calendar.is_open(Timestamp::from_micros(4_000)));
@@ -1168,7 +1471,7 @@ mod tests {
         let snapshot = sm.build_snapshot().await.unwrap();
         assert_eq!(snapshot.meta.last_log_id.unwrap().index, 5);
         let loaded = snapshot_store.load().unwrap().unwrap();
-        assert_eq!(loaded.manifest.schema_version, 3);
+        assert_eq!(loaded.manifest.schema_version, 5);
     }
 
     fn downcast_state_v2(state: &State) -> StateV2 {
@@ -1217,7 +1520,7 @@ mod tests {
             orders,
             deals: state.deals.clone(),
             ledger: state.ledger.clone(),
-            idempotency: state.idempotency.clone(),
+            idempotency: BTreeMap::new(),
             challenges: state.challenges.clone(),
             risk: state.risk.clone(),
             pending_by_symbol: state.pending_by_symbol.clone(),
@@ -1266,7 +1569,7 @@ mod tests {
             .unwrap();
         let sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
         let restored = sm.snapshot_view();
-        assert_eq!(restored.schema_version, 3);
+        assert_eq!(restored.schema_version, 5);
         assert_eq!(restored.orders.len(), 2);
         let pending_order = restored
             .orders
@@ -1311,6 +1614,257 @@ mod tests {
         assert_eq!(
             spec.calendar.next_close(Timestamp::from_micros(4_000)),
             None
+        );
+    }
+    #[tokio::test]
+    async fn log_payload_decodes_v1_and_v2_and_rejects_unknown_versions() {
+        let quote = envelope(
+            Command::RecordQuote {
+                symbol_id: SymbolId::new(1001),
+                bid: Price::parse("1.08421", 5).unwrap(),
+                ask: Price::parse("1.08433", 5).unwrap(),
+                quote_seq: 1,
+                source_ts_micros: 3_000,
+                accepted: true,
+            },
+            "",
+            None,
+        );
+        let v1 = LogCommand::new(123, 1, quote.clone());
+        let encoded_v1 = v1.encode().unwrap();
+        assert_eq!(
+            LogPayload::decode(&encoded_v1).unwrap(),
+            LogPayload::V1(Box::new(v1))
+        );
+        let batch = LogBatch::new(vec![
+            LogBatchItem {
+                ts_micros: 100,
+                command: quote.clone(),
+            },
+            LogBatchItem {
+                ts_micros: 200,
+                command: quote,
+            },
+        ]);
+        let encoded_v2 = batch.encode().unwrap();
+        assert_eq!(
+            LogPayload::decode(&encoded_v2).unwrap(),
+            LogPayload::V2(batch)
+        );
+        let bad = LogBatch {
+            v: 99,
+            items: Vec::new(),
+        }
+        .encode()
+        .unwrap();
+        assert!(LogPayload::decode(&bad).is_err());
+        assert!(LogPayload::decode(&[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn batch_apply_preserves_order_idempotency_and_matches_sequential_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+        let membership =
+            openraft::Membership::new(vec![std::collections::BTreeSet::from([1])], None);
+        let account_id = AccountId::new(1);
+        let open = envelope(
+            Command::OpenAccount {
+                currency: "USD".into(),
+                leverage: 100,
+                group_id: GroupId::new(1),
+            },
+            "batch-open",
+            None,
+        );
+        let deposit_payload = Command::Deposit {
+            amount: Money::parse("100.00", 2).unwrap(),
+            currency: "USD".into(),
+            reference: "batch".into(),
+        };
+        let first = envelope(deposit_payload.clone(), "batch-dep", Some(account_id));
+        let duplicate = envelope(deposit_payload, "batch-dep", Some(account_id));
+        let second = envelope(
+            Command::Deposit {
+                amount: Money::parse("50.00", 2).unwrap(),
+                currency: "USD".into(),
+                reference: "batch".into(),
+            },
+            "batch-dep-2",
+            Some(account_id),
+        );
+        let batch = LogBatch::new(vec![
+            LogBatchItem {
+                ts_micros: 3_000,
+                command: first.clone(),
+            },
+            LogBatchItem {
+                ts_micros: 4_000,
+                command: duplicate.clone(),
+            },
+            LogBatchItem {
+                ts_micros: 5_000,
+                command: second.clone(),
+            },
+        ]);
+        let responses = sm
+            .apply(vec![
+                entry(0, 0, EntryPayload::Membership(membership)),
+                normal(1, 1, 2_000, open.clone()),
+                entry(2, 1, EntryPayload::Normal(batch.encode().unwrap())),
+            ])
+            .await
+            .unwrap();
+        let batch_responses: Vec<CommandResponse> = postcard::from_bytes(&responses[2]).unwrap();
+        assert_eq!(batch_responses.len(), 3);
+        assert!(batch_responses[0].is_ok());
+        assert!(batch_responses[1].is_ok());
+        assert!(batch_responses[1].idempotent_replay);
+        assert_eq!(batch_responses[0].balance, batch_responses[1].balance);
+        assert!(batch_responses[2].is_ok());
+
+        let mut expected = initial_state();
+        apply_command(&mut expected, &open, Timestamp::from_micros(2_000), 1);
+        apply_command(&mut expected, &first, Timestamp::from_micros(3_000), 1);
+        apply_command(&mut expected, &duplicate, Timestamp::from_micros(4_000), 1);
+        apply_command(&mut expected, &second, Timestamp::from_micros(5_000), 1);
+        assert_eq!(
+            state_hash(&sm.snapshot_view()).unwrap(),
+            state_hash(&expected).unwrap()
+        );
+        assert_eq!(
+            sm.snapshot_view().accounts[&account_id].balance.to_string(),
+            "150.00"
+        );
+    }
+
+    fn downcast_state_v3(state: &State) -> StateV3 {
+        StateV3 {
+            schema_version: 3,
+            shard_id: state.shard_id,
+            last_seq: state.last_seq,
+            next_account_id: state.next_account_id,
+            next_order_id: state.next_order_id,
+            next_deal_id: state.next_deal_id,
+            next_ledger_id: state.next_ledger_id,
+            next_challenge_id: state.next_challenge_id,
+            accounts: state.accounts.clone(),
+            symbols: state.symbols.clone(),
+            quotes: state.quotes.clone(),
+            orders: state.orders.clone(),
+            deals: state.deals.clone(),
+            ledger: state.ledger.clone(),
+            idempotency: BTreeMap::new(),
+            challenges: state.challenges.clone(),
+            risk: state.risk.clone(),
+            pending_by_symbol: state.pending_by_symbol.clone(),
+            expiry_schedule: state.expiry_schedule.clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_snapshot_upcasts_to_v5_and_rebuilds_client_order_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = legacy_state();
+        let legacy = downcast_state_v3(&current);
+        let legacy_hash = legacy_state_hash(&legacy).unwrap();
+        let body = postcard::to_allocvec(&CoreStateDataV3 {
+            last_applied: Some(log_id_from_parts(4, 1)),
+            last_membership: StoredMembership::default(),
+            state: legacy,
+        })
+        .unwrap();
+        SnapshotStore::new(dir.path())
+            .write(
+                SnapshotManifest::new(0, 3, current.last_seq.get(), 4, 1, legacy_hash, 0, "none"),
+                &body,
+            )
+            .unwrap();
+        let sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+        let restored = sm.snapshot_view();
+        assert_eq!(restored.schema_version, 5);
+        let order = restored.orders.values().next().unwrap();
+        assert_eq!(
+            restored
+                .client_orders
+                .get(&order.account_id)
+                .and_then(|orders| orders.get(&order.client_order_id)),
+            Some(&order.id)
+        );
+        assert_eq!(sm.applied().unwrap().0.unwrap().index, 4);
+    }
+    #[tokio::test]
+    async fn v4_snapshot_upcasts_to_v5_with_idempotency_fingerprint_and_position_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = legacy_state();
+        let deposit_command = Command::Deposit {
+            amount: Money::parse("10000.00", 2).unwrap(),
+            currency: "USD".into(),
+            reference: "legacy".into(),
+        };
+        let mut idempotency = BTreeMap::new();
+        idempotency.insert(
+            "v4-key".to_string(),
+            IdempotencyRecordV4 {
+                tenant_id: relia_types::TenantId::new(1),
+                account_id: Some(AccountId::new(1)),
+                command: deposit_command.clone(),
+                response: CommandResponse::accepted(),
+            },
+        );
+        let legacy = StateV4 {
+            schema_version: 4,
+            shard_id: current.shard_id,
+            last_seq: current.last_seq,
+            next_account_id: current.next_account_id,
+            next_order_id: current.next_order_id,
+            next_deal_id: current.next_deal_id,
+            next_ledger_id: current.next_ledger_id,
+            next_challenge_id: current.next_challenge_id,
+            accounts: current.accounts.clone(),
+            symbols: current.symbols.clone(),
+            quotes: current.quotes.clone(),
+            orders: current.orders.clone(),
+            deals: current.deals.clone(),
+            ledger: current.ledger.clone(),
+            idempotency,
+            challenges: current.challenges.clone(),
+            risk: current.risk.clone(),
+            pending_by_symbol: current.pending_by_symbol.clone(),
+            expiry_schedule: current.expiry_schedule.clone(),
+            client_orders: current.client_orders.clone(),
+        };
+        let legacy_hash = legacy_state_hash(&legacy).unwrap();
+        let body = postcard::to_allocvec(&CoreStateDataV4 {
+            last_applied: Some(log_id_from_parts(5, 1)),
+            last_membership: StoredMembership::default(),
+            state: legacy,
+        })
+        .unwrap();
+        SnapshotStore::new(dir.path())
+            .write(
+                SnapshotManifest::new(0, 4, current.last_seq.get(), 5, 1, legacy_hash, 0, "none"),
+                &body,
+            )
+            .unwrap();
+        let sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+        let restored = sm.snapshot_view();
+        assert_eq!(restored.schema_version, 5);
+        assert_eq!(
+            restored.idempotency["v4-key"].command_fingerprint,
+            deposit_command.fingerprint()
+        );
+        assert!(restored
+            .position_holders
+            .get(&SymbolId::new(1001))
+            .unwrap()
+            .contains(&AccountId::new(1)));
+        assert_eq!(
+            restored
+                .client_orders
+                .get(&AccountId::new(1))
+                .and_then(|orders| orders.get("legacy-order")),
+            Some(&OrderId::new(1))
         );
     }
 }

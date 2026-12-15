@@ -7,7 +7,7 @@
 //! The frame CRC covers bytes from `seq` through the payload.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::Write;
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
 
@@ -15,7 +15,9 @@ use relia_types::Seq;
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
-use crate::meta::atomic_write;
+use crate::meta::{atomic_write, pwrite_all};
+
+const WAL_PREALLOC_BYTES: u64 = 1024 * 1024;
 
 /// WAL magic as documented in `docs/22-database-contracts.md`.
 pub const WAL_MAGIC: u32 = 0x5245_4C31;
@@ -97,6 +99,8 @@ pub struct Wal {
     entries: Vec<WalEntry>,
     offsets: Vec<u64>,
     next_offset: u64,
+    preallocated_end: u64,
+    encode_buf: Vec<u8>,
     torn_tail_recovered: bool,
 }
 
@@ -121,7 +125,7 @@ impl Wal {
             Err(err) => return Err(err.into()),
         };
 
-        let (mut file, entries, offsets, next_offset, torn) = match bytes_opt {
+        let (file, entries, offsets, next_offset, torn) = match bytes_opt {
             None => {
                 let mut file = OpenOptions::new()
                     .read(true)
@@ -150,8 +154,7 @@ impl Wal {
                 )
             }
         };
-        file.seek(SeekFrom::End(0))?;
-
+        let preallocated_end = next_offset;
         Ok(Self {
             path,
             file,
@@ -159,6 +162,8 @@ impl Wal {
             entries,
             offsets,
             next_offset,
+            preallocated_end,
+            encode_buf: Vec::new(),
             torn_tail_recovered: torn,
         })
     }
@@ -201,36 +206,25 @@ impl Wal {
         if start >= end {
             return Vec::new();
         }
-        self.entries
-            .iter()
-            .filter(|e| {
-                let seq = e.seq.get();
-                seq >= start && seq < end
-            })
-            .cloned()
-            .collect()
+        self.read_bounds(start..end)
     }
 
     /// Read entries matching a Rust range of sequence numbers.
     pub fn read_bounds<R: RangeBounds<u64>>(&self, range: R) -> Vec<WalEntry> {
-        self.entries
-            .iter()
-            .filter(|e| {
-                let seq = e.seq.get();
-                let lower = match range.start_bound() {
-                    Bound::Included(v) => seq >= *v,
-                    Bound::Excluded(v) => seq > *v,
-                    Bound::Unbounded => true,
-                };
-                let upper = match range.end_bound() {
-                    Bound::Included(v) => seq <= *v,
-                    Bound::Excluded(v) => seq < *v,
-                    Bound::Unbounded => true,
-                };
-                lower && upper
-            })
-            .cloned()
-            .collect()
+        let start = match range.start_bound() {
+            Bound::Included(value) => self.entries.partition_point(|e| e.seq.get() < *value),
+            Bound::Excluded(value) => self.entries.partition_point(|e| e.seq.get() <= *value),
+            Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(value) => self.entries.partition_point(|e| e.seq.get() <= *value),
+            Bound::Excluded(value) => self.entries.partition_point(|e| e.seq.get() < *value),
+            Bound::Unbounded => self.entries.len(),
+        };
+        if start >= end {
+            return Vec::new();
+        }
+        self.entries[start..end].to_vec()
     }
 
     /// Append one record and fsync before returning.
@@ -260,24 +254,33 @@ impl Wal {
             expected = Some(seq + 1);
         }
 
-        let mut encoded = Vec::new();
+        let total_bytes: usize = entries
+            .iter()
+            .map(|entry| FRAME_HEADER_LEN + entry.payload.len() + FRAME_TRAILER_LEN)
+            .sum();
+        let mut encoded = std::mem::take(&mut self.encode_buf);
+        encoded.clear();
+        if encoded.capacity() < total_bytes {
+            encoded.reserve(total_bytes - encoded.capacity());
+        }
         let mut new_offsets = Vec::with_capacity(entries.len());
         let base_offset = self.next_offset;
         let mut cursor = base_offset;
         for entry in entries {
             new_offsets.push(cursor);
-            let frame = encode_frame(entry)?;
-            cursor += frame.len() as u64;
-            encoded.extend_from_slice(&frame);
+            let before = encoded.len();
+            encode_frame_into(entry, &mut encoded)?;
+            cursor += (encoded.len() - before) as u64;
         }
-
-        self.file.seek(SeekFrom::End(0))?;
-        self.file.write_all(&encoded)?;
+        self.ensure_preallocated(cursor)?;
+        pwrite_all(&self.file, base_offset, &encoded)?;
         self.file.sync_all()?;
-
+        self.entries.reserve(entries.len());
+        self.offsets.reserve(entries.len());
         self.entries.extend_from_slice(entries);
         self.offsets.extend(new_offsets);
         self.next_offset = cursor;
+        self.encode_buf = encoded;
         Ok(())
     }
 
@@ -300,11 +303,11 @@ impl Wal {
         };
         self.file.set_len(new_len)?;
         self.file.sync_all()?;
-        self.file.seek(SeekFrom::End(0))?;
         let removed = self.entries.len() - index;
         self.entries.truncate(index);
         self.offsets.truncate(index);
         self.next_offset = new_len;
+        self.preallocated_end = new_len;
         Ok(removed)
     }
 
@@ -334,18 +337,48 @@ impl Wal {
         }
         // Rewriting under a temp file and rename keeps the WAL file all-or-nothing.
         atomic_write(&self.path, &bytes)?;
-        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
-        file.seek(SeekFrom::End(0))?;
+        let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
         self.file = file;
         self.entries = remaining;
         self.offsets = offsets;
         self.next_offset = cursor;
+        self.preallocated_end = cursor;
         Ok(Some((removed_last.seq, removed_last.term)))
     }
 
     /// Path on disk.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn ensure_preallocated(&mut self, cursor: u64) -> Result<(), StoreError> {
+        if self.preallocated_end == u64::MAX || cursor <= self.preallocated_end {
+            return Ok(());
+        }
+        let target = cursor.saturating_add(WAL_PREALLOC_BYTES);
+        if target <= self.preallocated_end {
+            return Ok(());
+        }
+        let start = self.preallocated_end.max(WAL_HEADER_LEN as u64);
+        let len = target.saturating_sub(start);
+        #[cfg(target_os = "linux")]
+        {
+            match rustix::fs::fallocate(
+                &self.file,
+                rustix::fs::FallocateFlags::KEEP_SIZE,
+                start,
+                len,
+            ) {
+                Ok(()) => self.preallocated_end = target,
+                Err(_) => self.preallocated_end = u64::MAX,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (start, len);
+            self.preallocated_end = u64::MAX;
+        }
+        Ok(())
     }
 
     /// Force the WAL file to durable storage.
@@ -502,21 +535,27 @@ fn validate_header(header: &[u8], requested_shard: u32) -> Result<(), StoreError
 }
 
 fn encode_frame(entry: &WalEntry) -> Result<Vec<u8>, StoreError> {
+    let total = FRAME_HEADER_LEN + entry.payload.len() + FRAME_TRAILER_LEN;
+    let mut frame = Vec::with_capacity(total);
+    encode_frame_into(entry, &mut frame)?;
+    Ok(frame)
+}
+
+fn encode_frame_into(entry: &WalEntry, frame: &mut Vec<u8>) -> Result<(), StoreError> {
     let payload_len =
         u32::try_from(entry.payload.len()).map_err(|_| StoreError::FrameTooLarge(u32::MAX))?;
     if payload_len > MAX_FRAME_PAYLOAD {
         return Err(StoreError::FrameTooLarge(payload_len));
     }
-    let total = FRAME_HEADER_LEN + entry.payload.len() + FRAME_TRAILER_LEN;
-    let mut frame = Vec::with_capacity(total);
+    let start = frame.len();
     frame.extend_from_slice(&payload_len.to_le_bytes());
     frame.extend_from_slice(&entry.seq.get().to_le_bytes());
     frame.extend_from_slice(&entry.term.to_le_bytes());
     frame.extend_from_slice(&entry.record_type.as_u16().to_le_bytes());
     frame.extend_from_slice(&entry.payload);
-    let crc = crc32c::crc32c(&frame[4..]);
+    let crc = crc32c::crc32c(&frame[start + 4..]);
     frame.extend_from_slice(&crc.to_le_bytes());
-    Ok(frame)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -652,6 +691,66 @@ mod tests {
         assert_eq!(reopened.seq_bounds(), Some((3, 4)));
         assert_eq!(reopened.entries()[0].payload, b"e3");
         assert_eq!(reopened.entries()[1].payload, b"e4");
+    }
+
+    #[test]
+    fn range_reads_respect_purge_truncate_and_nonzero_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let mut wal = Wal::open(&path, 0).unwrap();
+        for seq in 10..=20 {
+            wal.append(entry(seq, 1, b"x")).unwrap();
+        }
+        assert_eq!(wal.seq_bounds(), Some((10, 20)));
+        assert_eq!(
+            wal.read_range(12, 15)
+                .iter()
+                .map(|e| e.seq.get())
+                .collect::<Vec<_>>(),
+            vec![12, 13, 14]
+        );
+        assert_eq!(
+            wal.read_bounds(12..=14)
+                .iter()
+                .map(|e| e.seq.get())
+                .collect::<Vec<_>>(),
+            vec![12, 13, 14]
+        );
+        assert_eq!(
+            wal.read_bounds((Bound::Excluded(12), Bound::Unbounded))
+                .iter()
+                .map(|e| e.seq.get())
+                .collect::<Vec<_>>(),
+            vec![13, 14, 15, 16, 17, 18, 19, 20]
+        );
+        assert!(wal.read_range(1, 5).is_empty());
+        assert!(wal.read_range(21, 30).is_empty());
+
+        wal.purge_upto(Seq::new(14)).unwrap();
+        assert_eq!(wal.seq_bounds(), Some((15, 20)));
+        assert_eq!(
+            wal.read_range(10, 17)
+                .iter()
+                .map(|e| e.seq.get())
+                .collect::<Vec<_>>(),
+            vec![15, 16]
+        );
+        wal.truncate_from(Seq::new(18)).unwrap();
+        assert_eq!(wal.seq_bounds(), Some((15, 17)));
+        assert_eq!(
+            wal.read_bounds(16..)
+                .iter()
+                .map(|e| e.seq.get())
+                .collect::<Vec<_>>(),
+            vec![16, 17]
+        );
+        assert_eq!(
+            wal.read_bounds(..=16)
+                .iter()
+                .map(|e| e.seq.get())
+                .collect::<Vec<_>>(),
+            vec![15, 16]
+        );
     }
 
     #[test]

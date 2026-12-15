@@ -1260,8 +1260,10 @@ dependencies = [
 name = "relia-core"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "chrono",
  "chrono-tz",
+ "postcard",
  "proptest",
  "relia-types",
  "serde",
@@ -1304,6 +1306,7 @@ dependencies = [
  "proptest",
  "relia-core",
  "relia-types",
+ "rustix",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
