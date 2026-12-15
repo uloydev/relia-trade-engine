@@ -1,4 +1,11 @@
 [advisories]
+# chrono is already a transitive dependency of openraft; chrono-tz provides the
+# IANA timezone database required for the pure trading calendar (Bit 11).
+# Both advisories are "unmaintained" notices with no safe upgrade available.
+ignore = [
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0555",
+]
 
 [licenses]
 private = { ignore = true }
