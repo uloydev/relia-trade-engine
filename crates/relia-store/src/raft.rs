@@ -1,0 +1,666 @@
+//! openraft 0.9 storage adapters over the framed WAL and snapshot store.
+//!
+//! The single-voter MVP uses node id `1`. The WAL frame carries `(seq, term, record_type, payload)`
+//! per `docs/22`; the leader node id in `LogId` is reconstructed as `SINGLE_VOTER_NODE_ID`.
+
+use std::fmt::Debug;
+use std::io::Cursor;
+use std::ops::RangeBounds;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use openraft::storage::{
+    LogFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
+};
+use openraft::{
+    BasicNode, CommittedLeaderId, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, LogState,
+    Membership, OptionalSend, Snapshot, SnapshotMeta, StorageError, StoredMembership, Vote,
+};
+use relia_types::Seq;
+use serde::{Deserialize, Serialize};
+
+use crate::error::StoreError;
+use crate::meta::{MetaStore, PersistedMeta};
+use crate::snapshot::{SnapshotManifest, SnapshotStore};
+use crate::wal::{RecordType, Wal, WalEntry};
+
+/// Single-voter node id used to reconstruct `LogId` values from the WAL frame.
+pub const SINGLE_VOTER_NODE_ID: u64 = 1;
+
+openraft::declare_raft_types!(
+    /// openraft type configuration for the Relia store and node.
+    pub ReliaRaftConfig:
+        D = Vec<u8>,
+        R = Vec<u8>,
+        NodeId = u64,
+        Node = BasicNode,
+);
+
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, StoreError> {
+    mutex
+        .lock()
+        .map_err(|_| StoreError::Io(std::io::Error::other("storage mutex poisoned")))
+}
+
+fn storage_io(err: StoreError, subject: ErrorSubject<u64>, verb: ErrorVerb) -> StorageError<u64> {
+    StorageError::from_io_error(subject, verb, std::io::Error::other(err.to_string()))
+}
+
+fn decode_err(
+    err: postcard::Error,
+    subject: ErrorSubject<u64>,
+    verb: ErrorVerb,
+) -> StorageError<u64> {
+    storage_io(
+        StoreError::Serialization(format!("postcard decode: {err}")),
+        subject,
+        verb,
+    )
+}
+
+fn log_id_from_parts(index: u64, term: u64) -> LogId<u64> {
+    LogId::new(CommittedLeaderId::new(term, SINGLE_VOTER_NODE_ID), index)
+}
+
+fn entry_to_wal(entry: Entry<ReliaRaftConfig>) -> Result<WalEntry, StoreError> {
+    let seq = Seq::new(entry.log_id.index);
+    let term = entry.log_id.leader_id.term;
+    match entry.payload {
+        EntryPayload::Blank => Ok(WalEntry::new(seq, term, RecordType::Noop, Vec::new())),
+        EntryPayload::Normal(data) => {
+            let payload = postcard::to_allocvec(&data)
+                .map_err(|e| StoreError::Serialization(format!("entry encode: {e}")))?;
+            Ok(WalEntry::new(seq, term, RecordType::Command, payload))
+        }
+        EntryPayload::Membership(membership) => {
+            let payload = postcard::to_allocvec(&membership)
+                .map_err(|e| StoreError::Serialization(format!("membership encode: {e}")))?;
+            Ok(WalEntry::new(seq, term, RecordType::Membership, payload))
+        }
+    }
+}
+
+fn wal_to_entry(entry: WalEntry) -> Result<Entry<ReliaRaftConfig>, StoreError> {
+    let log_id = log_id_from_parts(entry.seq.get(), entry.term);
+    let payload = match entry.record_type {
+        RecordType::Command => {
+            let data: Vec<u8> = postcard::from_bytes(&entry.payload)
+                .map_err(|e| StoreError::Serialization(format!("entry decode: {e}")))?;
+            EntryPayload::Normal(data)
+        }
+        RecordType::Noop | RecordType::SnapshotMarker => EntryPayload::Blank,
+        RecordType::Membership => {
+            let membership: Membership<u64, BasicNode> = postcard::from_bytes(&entry.payload)
+                .map_err(|e| StoreError::Serialization(format!("membership decode: {e}")))?;
+            EntryPayload::Membership(membership)
+        }
+    };
+    Ok(Entry { log_id, payload })
+}
+
+#[derive(Debug)]
+struct LogInner {
+    wal: Wal,
+    meta_store: MetaStore,
+    meta: PersistedMeta,
+}
+
+/// Durable openraft log store backed by the framed WAL.
+#[derive(Debug, Clone)]
+pub struct WalLogStore {
+    inner: Arc<Mutex<LogInner>>,
+    shard_id: u32,
+}
+
+impl WalLogStore {
+    /// Open or create the log store under `dir` for `shard_id`.
+    pub fn open(dir: impl AsRef<Path>, shard_id: u32) -> Result<Self, StoreError> {
+        let dir = dir.as_ref();
+        std::fs::create_dir_all(dir)?;
+        let wal = Wal::open(dir.join("wal.log"), shard_id)?;
+        let meta_store = MetaStore::new(dir.join("wal.meta"));
+        let meta = meta_store.load()?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(LogInner {
+                wal,
+                meta_store,
+                meta,
+            })),
+            shard_id,
+        })
+    }
+
+    /// Shard id of this log.
+    pub const fn shard_id(&self) -> u32 {
+        self.shard_id
+    }
+
+    /// Whether a torn tail was discarded during the last open.
+    pub fn torn_tail_recovered(&self) -> Result<bool, StoreError> {
+        Ok(lock(&self.inner)?.wal.torn_tail_recovered())
+    }
+
+    /// Current number of durable entries.
+    pub fn entry_count(&self) -> Result<usize, StoreError> {
+        Ok(lock(&self.inner)?.wal.len())
+    }
+
+    /// Directory-independent low-level read used by tests and tooling.
+    pub fn read_range(&self, start: u64, end: u64) -> Result<Vec<WalEntry>, StoreError> {
+        Ok(lock(&self.inner)?.wal.read_range(start, end))
+    }
+}
+
+impl RaftLogReader<ReliaRaftConfig> for WalLogStore {
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
+        &mut self,
+        range: RB,
+    ) -> Result<Vec<Entry<ReliaRaftConfig>>, StorageError<u64>> {
+        let entries = {
+            let inner = lock(&self.inner)
+                .map_err(|e| storage_io(e, ErrorSubject::Logs, ErrorVerb::Read))?;
+            inner.wal.read_bounds(range)
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            out.push(
+                wal_to_entry(entry)
+                    .map_err(|err| storage_io(err, ErrorSubject::Logs, ErrorVerb::Read))?,
+            );
+        }
+        Ok(out)
+    }
+}
+
+impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
+    type LogReader = WalLogStore;
+
+    async fn get_log_state(&mut self) -> Result<LogState<ReliaRaftConfig>, StorageError<u64>> {
+        let inner =
+            lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Logs, ErrorVerb::Read))?;
+        let last_purged_log_id = inner
+            .meta
+            .last_purged()
+            .map(|(index, term)| log_id_from_parts(index, term));
+        let last_log_id = match inner.wal.entries().last() {
+            Some(entry) => Some(log_id_from_parts(entry.seq.get(), entry.term)),
+            None => last_purged_log_id,
+        };
+        Ok(LogState {
+            last_purged_log_id,
+            last_log_id,
+        })
+    }
+
+    async fn get_log_reader(&mut self) -> Self::LogReader {
+        self.clone()
+    }
+
+    async fn save_vote(&mut self, vote: &Vote<u64>) -> Result<(), StorageError<u64>> {
+        let mut inner =
+            lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Vote, ErrorVerb::Write))?;
+        inner
+            .meta
+            .set_vote(vote.leader_id.term, vote.leader_id.node_id, vote.committed);
+        let meta = inner.meta.clone();
+        inner
+            .meta_store
+            .store(&meta)
+            .map_err(|e| storage_io(e, ErrorSubject::Vote, ErrorVerb::Write))
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote<u64>>, StorageError<u64>> {
+        let inner =
+            lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Vote, ErrorVerb::Read))?;
+        Ok(inner.meta.vote().map(|(term, node_id, committed)| Vote {
+            leader_id: openraft::LeaderId::new(term, node_id),
+            committed,
+        }))
+    }
+
+    async fn save_committed(
+        &mut self,
+        committed: Option<LogId<u64>>,
+    ) -> Result<(), StorageError<u64>> {
+        let mut inner =
+            lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))?;
+        match committed {
+            Some(log_id) => inner
+                .meta
+                .set_committed(log_id.index, log_id.leader_id.term),
+            None => {
+                inner.meta.committed_index = None;
+                inner.meta.committed_term = None;
+            }
+        }
+        let meta = inner.meta.clone();
+        inner
+            .meta_store
+            .store(&meta)
+            .map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))
+    }
+
+    async fn read_committed(&mut self) -> Result<Option<LogId<u64>>, StorageError<u64>> {
+        let inner =
+            lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Read))?;
+        Ok(inner
+            .meta
+            .committed()
+            .map(|(index, term)| log_id_from_parts(index, term)))
+    }
+
+    async fn append<I>(
+        &mut self,
+        entries: I,
+        callback: LogFlushed<ReliaRaftConfig>,
+    ) -> Result<(), StorageError<u64>>
+    where
+        I: IntoIterator<Item = Entry<ReliaRaftConfig>> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let mut wal_entries = Vec::new();
+        for entry in entries {
+            match entry_to_wal(entry) {
+                Ok(wal_entry) => wal_entries.push(wal_entry),
+                Err(err) => {
+                    callback.log_io_completed(Err(std::io::Error::other(err.to_string())));
+                    return Err(storage_io(err, ErrorSubject::Logs, ErrorVerb::Write));
+                }
+            }
+        }
+        let result = {
+            let mut inner = lock(&self.inner)
+                .map_err(|e| storage_io(e, ErrorSubject::Logs, ErrorVerb::Write))?;
+            inner.wal.append_batch(&wal_entries)
+        };
+        match result {
+            Ok(()) => {
+                callback.log_io_completed(Ok(()));
+                Ok(())
+            }
+            Err(err) => {
+                callback.log_io_completed(Err(std::io::Error::other(err.to_string())));
+                Err(storage_io(err, ErrorSubject::Logs, ErrorVerb::Write))
+            }
+        }
+    }
+
+    async fn truncate(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
+        let mut inner =
+            lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Logs, ErrorVerb::Delete))?;
+        inner
+            .wal
+            .truncate_from(Seq::new(log_id.index))
+            .map(|_| ())
+            .map_err(|e| storage_io(e, ErrorSubject::Log(log_id), ErrorVerb::Delete))
+    }
+
+    async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
+        let mut inner =
+            lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Logs, ErrorVerb::Delete))?;
+        inner
+            .wal
+            .purge_upto(Seq::new(log_id.index))
+            .map_err(|e| storage_io(e, ErrorSubject::Log(log_id), ErrorVerb::Delete))?;
+        inner
+            .meta
+            .set_last_purged(log_id.index, log_id.leader_id.term);
+        let meta = inner.meta.clone();
+        inner
+            .meta_store
+            .store(&meta)
+            .map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))
+    }
+}
+
+/// Applied log id and membership returned by the state machine.
+pub type AppliedState = (Option<LogId<u64>>, StoredMembership<u64, BasicNode>);
+
+/// State machine data persisted in snapshots.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct StateData {
+    last_applied: Option<LogId<u64>>,
+    last_membership: StoredMembership<u64, BasicNode>,
+    applied: Vec<Vec<u8>>,
+}
+
+#[derive(Debug)]
+struct MachineInner {
+    state: StateData,
+    snapshots: SnapshotStore,
+    shard_id: u32,
+}
+
+/// Simple openraft state machine that records applied normal payloads and persists snapshots.
+#[derive(Debug, Clone)]
+pub struct ReliaStateMachine {
+    inner: Arc<Mutex<MachineInner>>,
+}
+
+impl ReliaStateMachine {
+    /// Open the state machine under `dir`, restoring the current snapshot when present.
+    pub fn open(dir: impl AsRef<Path>, shard_id: u32) -> Result<Self, StoreError> {
+        let dir = dir.as_ref();
+        std::fs::create_dir_all(dir)?;
+        let snapshots = SnapshotStore::new(dir);
+        let state = match snapshots.load()? {
+            Some(record) => postcard::from_bytes(&record.body)
+                .map_err(|e| StoreError::CorruptSnapshot(format!("state decode: {e}")))?,
+            None => StateData::default(),
+        };
+        Ok(Self {
+            inner: Arc::new(Mutex::new(MachineInner {
+                state,
+                snapshots,
+                shard_id,
+            })),
+        })
+    }
+
+    /// Last applied log id and membership as recorded in the state machine.
+    pub fn applied(&self) -> Result<AppliedState, StoreError> {
+        let inner = lock(&self.inner)?;
+        Ok((
+            inner.state.last_applied,
+            inner.state.last_membership.clone(),
+        ))
+    }
+
+    /// Read the currently applied payloads (tests and diagnostics).
+    pub fn applied_payloads(&self) -> Result<Vec<Vec<u8>>, StoreError> {
+        Ok(lock(&self.inner)?.state.applied.clone())
+    }
+}
+
+impl RaftStateMachine<ReliaRaftConfig> for ReliaStateMachine {
+    type SnapshotBuilder = ReliaStateMachine;
+
+    async fn applied_state(
+        &mut self,
+    ) -> Result<(Option<LogId<u64>>, StoredMembership<u64, BasicNode>), StorageError<u64>> {
+        let inner = lock(&self.inner)
+            .map_err(|e| storage_io(e, ErrorSubject::StateMachine, ErrorVerb::Read))?;
+        Ok((
+            inner.state.last_applied,
+            inner.state.last_membership.clone(),
+        ))
+    }
+
+    async fn apply<I>(&mut self, entries: I) -> Result<Vec<Vec<u8>>, StorageError<u64>>
+    where
+        I: IntoIterator<Item = Entry<ReliaRaftConfig>> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let mut inner = lock(&self.inner)
+            .map_err(|e| storage_io(e, ErrorSubject::StateMachine, ErrorVerb::Write))?;
+        let mut responses = Vec::new();
+        for entry in entries {
+            let log_id = entry.log_id;
+            if let Some(prev) = inner.state.last_applied {
+                let expected = prev.index.saturating_add(1);
+                if log_id.index != expected {
+                    return Err(storage_io(
+                        StoreError::NonContiguous {
+                            expected,
+                            got: log_id.index,
+                        },
+                        ErrorSubject::Apply(log_id),
+                        ErrorVerb::Write,
+                    ));
+                }
+            }
+            let response = match &entry.payload {
+                EntryPayload::Blank => Vec::new(),
+                EntryPayload::Normal(data) => {
+                    inner.state.applied.push(data.clone());
+                    data.clone()
+                }
+                EntryPayload::Membership(membership) => {
+                    inner.state.last_membership =
+                        StoredMembership::new(Some(log_id), membership.clone());
+                    Vec::new()
+                }
+            };
+            inner.state.last_applied = Some(log_id);
+            responses.push(response);
+        }
+        Ok(responses)
+    }
+
+    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        self.clone()
+    }
+
+    async fn begin_receiving_snapshot(
+        &mut self,
+    ) -> Result<Box<Cursor<Vec<u8>>>, StorageError<u64>> {
+        Ok(Box::new(Cursor::new(Vec::new())))
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMeta<u64, BasicNode>,
+        snapshot: Box<Cursor<Vec<u8>>>,
+    ) -> Result<(), StorageError<u64>> {
+        let body = snapshot.into_inner();
+        let mut state: StateData = postcard::from_bytes(&body)
+            .map_err(|e| decode_err(e, ErrorSubject::Snapshot(None), ErrorVerb::Read))?;
+        if let Some(log_id) = meta.last_log_id {
+            state.last_applied = Some(log_id);
+        }
+        state.last_membership = meta.last_membership.clone();
+        let mut inner = lock(&self.inner)
+            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Write))?;
+        let new_body = postcard::to_allocvec(&state).map_err(|e| {
+            storage_io(
+                StoreError::Serialization(e.to_string()),
+                ErrorSubject::Snapshot(None),
+                ErrorVerb::Write,
+            )
+        })?;
+        let last_index = state.last_applied.map(|l| l.index).unwrap_or(0);
+        let last_term = state.last_applied.map(|l| l.leader_id.term).unwrap_or(0);
+        let manifest = SnapshotManifest::new(
+            inner.shard_id,
+            1,
+            last_index,
+            last_index,
+            last_term,
+            "crc32c:installed",
+            meta.last_log_id.map(|_| 0).unwrap_or(0),
+            "none",
+        );
+        inner
+            .snapshots
+            .write(manifest, &new_body)
+            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Write))?;
+        inner.state = state;
+        Ok(())
+    }
+
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> Result<Option<Snapshot<ReliaRaftConfig>>, StorageError<u64>> {
+        let inner = lock(&self.inner)
+            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Read))?;
+        let record = inner
+            .snapshots
+            .load()
+            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Read))?;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let last_log_id = Some(log_id_from_parts(
+            record.manifest.last_log_index,
+            record.manifest.last_log_term,
+        ));
+        let state: StateData = postcard::from_bytes(&record.body)
+            .map_err(|e| decode_err(e, ErrorSubject::Snapshot(None), ErrorVerb::Read))?;
+        let meta = SnapshotMeta {
+            last_log_id,
+            last_membership: state.last_membership,
+            snapshot_id: format!("snap-{}", record.manifest.last_log_index),
+        };
+        Ok(Some(Snapshot {
+            meta,
+            snapshot: Box::new(Cursor::new(record.body)),
+        }))
+    }
+}
+
+impl RaftSnapshotBuilder<ReliaRaftConfig> for ReliaStateMachine {
+    async fn build_snapshot(&mut self) -> Result<Snapshot<ReliaRaftConfig>, StorageError<u64>> {
+        let inner = lock(&self.inner)
+            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Write))?;
+        let body = postcard::to_allocvec(&inner.state).map_err(|e| {
+            storage_io(
+                StoreError::Serialization(e.to_string()),
+                ErrorSubject::Snapshot(None),
+                ErrorVerb::Write,
+            )
+        })?;
+        let last_index = inner.state.last_applied.map(|l| l.index).unwrap_or(0);
+        let last_term = inner
+            .state
+            .last_applied
+            .map(|l| l.leader_id.term)
+            .unwrap_or(0);
+        let manifest = SnapshotManifest::new(
+            inner.shard_id,
+            1,
+            last_index,
+            last_index,
+            last_term,
+            format!("crc32c:{:08x}", crc32c::crc32c(&body)),
+            0,
+            "none",
+        );
+        inner
+            .snapshots
+            .write(manifest, &body)
+            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Write))?;
+        let meta = SnapshotMeta {
+            last_log_id: inner.state.last_applied,
+            last_membership: inner.state.last_membership.clone(),
+            snapshot_id: format!("snap-{last_index}"),
+        };
+        Ok(Snapshot {
+            meta,
+            snapshot: Box::new(Cursor::new(body)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openraft::storage::RaftLogStorageExt;
+
+    fn entry(index: u64, term: u64, payload: Vec<u8>) -> Entry<ReliaRaftConfig> {
+        Entry {
+            log_id: log_id_from_parts(index, term),
+            payload: EntryPayload::Normal(payload),
+        }
+    }
+
+    #[tokio::test]
+    async fn log_store_round_trip_vote_and_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = WalLogStore::open(dir.path(), 0).unwrap();
+        assert_eq!(store.get_log_state().await.unwrap().last_log_id, None);
+
+        let vote = Vote::new_committed(3, SINGLE_VOTER_NODE_ID);
+        store.save_vote(&vote).await.unwrap();
+        assert_eq!(store.read_vote().await.unwrap(), Some(vote));
+
+        store
+            .blocking_append(vec![
+                entry(1, 3, b"one".to_vec()),
+                entry(2, 3, b"two".to_vec()),
+            ])
+            .await
+            .unwrap();
+        let state = store.get_log_state().await.unwrap();
+        assert_eq!(state.last_log_id, Some(log_id_from_parts(2, 3)));
+        assert_eq!(state.last_purged_log_id, None);
+        let entries = store.try_get_log_entries(1..3).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].payload, EntryPayload::Normal(b"two".to_vec()));
+
+        store.purge(log_id_from_parts(1, 3)).await.unwrap();
+        let state = store.get_log_state().await.unwrap();
+        assert_eq!(state.last_purged_log_id, Some(log_id_from_parts(1, 3)));
+        assert_eq!(state.last_log_id, Some(log_id_from_parts(2, 3)));
+        store.truncate(log_id_from_parts(2, 3)).await.unwrap();
+        assert_eq!(
+            store.get_log_state().await.unwrap().last_log_id,
+            Some(log_id_from_parts(1, 3))
+        );
+        drop(store);
+
+        // Metadata and log survive a reopen.
+        let mut reopened = WalLogStore::open(dir.path(), 0).unwrap();
+        assert_eq!(reopened.read_vote().await.unwrap(), Some(vote));
+        let state = reopened.get_log_state().await.unwrap();
+        assert_eq!(state.last_purged_log_id, Some(log_id_from_parts(1, 3)));
+        assert_eq!(state.last_log_id, Some(log_id_from_parts(1, 3)));
+        reopened
+            .blocking_append(vec![entry(2, 4, b"new-two".to_vec())])
+            .await
+            .unwrap();
+        let entries = reopened.try_get_log_entries(1..3).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].log_id, log_id_from_parts(2, 4));
+    }
+
+    #[tokio::test]
+    async fn state_machine_apply_and_snapshot_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = ReliaStateMachine::open(dir.path(), 0).unwrap();
+        let responses = sm
+            .apply(vec![entry(1, 1, b"a".to_vec()), entry(2, 1, b"b".to_vec())])
+            .await
+            .unwrap();
+        assert_eq!(responses, vec![b"a".to_vec(), b"b".to_vec()]);
+        assert_eq!(
+            sm.applied_state().await.unwrap().0,
+            Some(log_id_from_parts(2, 1))
+        );
+        let snapshot = sm.build_snapshot().await.unwrap();
+        assert_eq!(snapshot.meta.last_log_id, Some(log_id_from_parts(2, 1)));
+        let current = sm.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(current.meta.last_log_id, Some(log_id_from_parts(2, 1)));
+
+        // Reopen restores state from the snapshot.
+        drop(sm);
+        let mut restored = ReliaStateMachine::open(dir.path(), 0).unwrap();
+        assert_eq!(
+            restored.applied_state().await.unwrap().0,
+            Some(log_id_from_parts(2, 1))
+        );
+        assert_eq!(
+            restored.applied_payloads().unwrap(),
+            vec![b"a".to_vec(), b"b".to_vec()]
+        );
+        // Receive the snapshot body into a fresh machine.
+        let received = Box::new(Cursor::new(current.snapshot.into_inner()));
+        restored
+            .install_snapshot(&current.meta, received)
+            .await
+            .unwrap();
+        let current_meta = restored.get_current_snapshot().await.unwrap().unwrap().meta;
+        assert_eq!(current_meta.last_log_id, Some(log_id_from_parts(2, 1)));
+    }
+
+    #[tokio::test]
+    async fn apply_rejects_non_contiguous_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = ReliaStateMachine::open(dir.path(), 0).unwrap();
+        sm.apply(vec![entry(1, 1, b"a".to_vec())]).await.unwrap();
+        let err = sm
+            .apply(vec![entry(3, 1, b"c".to_vec())])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("contiguous"));
+    }
+}
