@@ -3,7 +3,9 @@
 Deterministic, event-sourced trading engine for prop firms and brokers: matching, real-time risk,
 ledger, market data, APIs, and the services around them.
 
-**Status:** workspace skeleton and contracts. Implementation lands in subsequent commits. See `PLAN.md`.
+**Status:** Bits 1 to 10 implemented: fixed-point types, WAL/snapshots/openraft adapters,
+deterministic core with ledger, market orders, valuation, stop-out/NBP, prop-firm rules,
+HTTP node and the thin web trader. See `PLAN.md` and `web/README.md`.
 
 ## Docs
 
