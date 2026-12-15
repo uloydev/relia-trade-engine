@@ -232,6 +232,27 @@ async fn http_vertical_slice_and_error_envelope() {
     assert!(text.contains("engine_commands_total"));
     assert!(text.contains("ticks_ingested_total"));
 
+    // Protected routes require a bearer token and return the error envelope.
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/symbols")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let unauth_json: Value =
+        serde_json::from_slice(&unauth.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(unauth_json["code"], "AUTH_REQUIRED");
+    assert_eq!(unauth_json["retryable"], false);
+    assert!(unauth_json["request_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("req-"));
+
     // Login via HTTP.
     let login_req = Request::builder()
         .method("POST")
@@ -310,6 +331,7 @@ async fn http_vertical_slice_and_error_envelope() {
         serde_json::from_slice(&bad_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(bad_json["code"], "VOLUME_ABOVE_MAX");
     assert!(bad_json["request_id"].as_str().unwrap().starts_with("req-"));
+    assert_eq!(bad_json["retryable"], false);
     assert_eq!(
         bad_json["message"],
         "Quantity is above the maximum for this symbol."

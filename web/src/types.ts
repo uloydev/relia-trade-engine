@@ -84,4 +84,5 @@ export interface ErrorEnvelope {
   code: string;
   message: string;
   request_id: string;
+  retryable: boolean;
 }

@@ -58,6 +58,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       code: "INTERNAL",
       message: "Something went wrong. Try again.",
       request_id: "",
+      retryable: false,
     };
     try {
       const parsed = (await response.json()) as Partial<ErrorEnvelope>;
@@ -65,6 +66,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
         code: typeof parsed.code === "string" ? parsed.code : envelope.code,
         message: typeof parsed.message === "string" ? parsed.message : envelope.message,
         request_id: typeof parsed.request_id === "string" ? parsed.request_id : "",
+        retryable: typeof parsed.retryable === "boolean" ? parsed.retryable : false,
       };
     } catch {
       // Keep fallback envelope.

@@ -2,7 +2,7 @@
 
 use axum::http::StatusCode;
 use axum::Json;
-use relia_types::ErrorCode;
+use relia_types::{ErrorCode, Retryable};
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,6 +14,7 @@ pub struct ErrorEnvelope {
     pub code: String,
     pub message: String,
     pub request_id: String,
+    pub retryable: bool,
 }
 
 /// Adapter error: stable code plus client-safe message.
@@ -49,6 +50,7 @@ impl ApiError {
             code: self.code.as_str().to_string(),
             message: self.message.clone(),
             request_id: format!("req-{id}"),
+            retryable: self.code.retryable() == Retryable::Yes,
         }
     }
 }

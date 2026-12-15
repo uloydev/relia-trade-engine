@@ -105,7 +105,9 @@ async fn logout(
 
 async fn symbols(
     State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
 ) -> Result<Json<Vec<SymbolView>>, (StatusCode, Json<ErrorEnvelope>)> {
+    let _session = session_of(&backend, &headers).map_err(map_err)?;
     Ok(Json(backend.list_symbols()))
 }
 
