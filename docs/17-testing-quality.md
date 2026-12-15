@@ -8,7 +8,7 @@
 | Property | invariants over random inputs | `proptest` |
 | Model-based | engine vs. reference model | custom harness |
 | Replay determinism | live == replay from log/snapshot | `relia-testkit` |
-| Fuzz | WAL/codec/parser robustness | `cargo-fuzz` |
+| Fuzz | WAL/codec/parser robustness | `cargo-afl` (AFL++, stable Rust) |
 | Integration | API → engine → store end-to-end | testcontainers-style |
 | Load | throughput/latency SLOs | custom harness |
 | Chaos | crash/failover/partition | `litmus`-style + scripts |

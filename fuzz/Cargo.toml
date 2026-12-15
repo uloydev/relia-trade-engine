@@ -1,0 +1,37 @@
+[package]
+name = "relia-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+
+[workspace]
+members = ["."]
+
+[dependencies]
+afl = "0.19"
+relia-store = { path = "../crates/relia-store" }
+relia-api = { path = "../crates/relia-api" }
+relia-types = { path = "../crates/relia-types" }
+serde_json = "1.0"
+
+[[bin]]
+name = "wal_decode"
+path = "fuzz_targets/wal_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_decode"
+path = "fuzz_targets/snapshot_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "api_json"
+path = "fuzz_targets/api_json.rs"
+test = false
+doc = false
+bench = false
