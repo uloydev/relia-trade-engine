@@ -1,0 +1,167 @@
+//! Wire DTOs (fixed-point values are decimal strings; never floats).
+
+use relia_types::{AccountId, TenantId};
+use serde::{Deserialize, Serialize};
+
+/// Authenticated session passed to backend methods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub token: String,
+    pub email: String,
+    pub tenant_id: TenantId,
+    pub account_ids: Vec<AccountId>,
+    pub scopes: Vec<String>,
+}
+
+impl Session {
+    /// Whether the session carries the named scope.
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LoginRequest {
+    pub email: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoginResponse {
+    pub token: String,
+    pub expires_at_micros: u64,
+    pub account_id: AccountId,
+    pub email: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LogoutResponse {
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SymbolView {
+    pub symbol_id: u32,
+    pub symbol: String,
+    pub display_name: String,
+    pub price_scale: u8,
+    pub tick_size: String,
+    pub qty_scale: u8,
+    pub min_qty: String,
+    pub max_qty: String,
+    pub qty_step: String,
+    pub contract_size: i64,
+    pub session_status: String,
+    pub frozen: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuoteView {
+    pub symbol_id: u32,
+    pub symbol: String,
+    pub bid: String,
+    pub ask: String,
+    pub spread: String,
+    pub quote_seq: u64,
+    pub source_ts_micros: u64,
+    pub last_update_micros: u64,
+    pub stale: bool,
+    pub change_bps: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountView {
+    pub account_id: AccountId,
+    pub currency: String,
+    pub leverage: u32,
+    pub status: String,
+    pub balance: String,
+    pub credit: String,
+    pub equity: String,
+    pub floating_pnl: String,
+    pub used_margin: String,
+    pub free_margin: String,
+    pub margin_level_bps: Option<i64>,
+    pub positions_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PositionView {
+    pub symbol_id: u32,
+    pub symbol: String,
+    pub side: String,
+    pub qty: String,
+    pub entry_price: String,
+    pub mark_price: String,
+    pub unrealized_pnl: String,
+    pub required_margin: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrderView {
+    pub order_id: u64,
+    pub client_order_id: String,
+    pub symbol_id: u32,
+    pub symbol: String,
+    pub side: String,
+    pub order_type: String,
+    pub qty: String,
+    pub state: String,
+    pub fill_price: Option<String>,
+    pub deal_id: Option<u64>,
+    pub reject_code: Option<String>,
+    pub realized_pnl: Option<String>,
+    pub created_ts_micros: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrderResult {
+    pub order: OrderView,
+    pub account: AccountView,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PlaceOrderRequest {
+    pub symbol: String,
+    pub side: String,
+    pub qty: String,
+    #[serde(default = "default_order_type")]
+    pub order_type: String,
+}
+
+fn default_order_type() -> String {
+    "market".into()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct ClosePositionRequest {
+    pub qty: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DepositRequest {
+    pub amount: String,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub reference: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct WithdrawRequest {
+    pub amount: String,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub reference: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HealthResponse {
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReadyResponse {
+    pub ready: bool,
+}

@@ -1,1 +1,241 @@
-//! relia-api crate skeleton.
+//! HTTP/JSON adapter for the Relia MVP Web API (docs/08 section 2).
+//!
+//! No business logic lives here. Every handler validates transport details, calls the injected
+//! [`Backend`], and maps errors to `{ code, message, request_id }`.
+
+pub mod backend;
+pub mod error;
+pub mod model;
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderName, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use relia_types::AccountId;
+use serde::Deserialize;
+
+pub use backend::Backend;
+pub use error::{message_for_code, ApiError, ErrorEnvelope};
+pub use model::*;
+
+fn bearer_token(headers: &HeaderMap) -> Result<&str, ApiError> {
+    let value = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::from_code(relia_types::ErrorCode::AuthRequired))?;
+    let token = value
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| ApiError::from_code(relia_types::ErrorCode::AuthRequired))?
+        .trim();
+    if token.is_empty() {
+        return Err(ApiError::from_code(relia_types::ErrorCode::AuthRequired));
+    }
+    Ok(token)
+}
+
+fn session_of(backend: &Arc<dyn Backend>, headers: &HeaderMap) -> Result<Session, ApiError> {
+    let token = bearer_token(headers)?;
+    backend.authenticate(token)
+}
+
+fn idempotency_key(headers: &HeaderMap) -> Result<String, ApiError> {
+    let name = HeaderName::from_static("idempotency-key");
+    let key = headers
+        .get(&name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.len() <= 128)
+        .ok_or_else(|| {
+            ApiError::new(
+                relia_types::ErrorCode::InvalidArgument,
+                "Idempotency-Key header is required.",
+            )
+        })?;
+    Ok(key.to_string())
+}
+
+fn map_err(err: ApiError) -> (StatusCode, Json<ErrorEnvelope>) {
+    error::into_response(err)
+}
+
+async fn healthz() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok".into(),
+    })
+}
+
+async fn readyz(State(backend): State<Arc<dyn Backend>>) -> Response {
+    let ready = backend.ready();
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(ReadyResponse { ready })).into_response()
+}
+
+async fn metrics(State(backend): State<Arc<dyn Backend>>) -> Response {
+    let body = backend.metrics();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn login(
+    State(backend): State<Arc<dyn Backend>>,
+    Json(request): Json<LoginRequest>,
+) -> Result<Json<LoginResponse>, (StatusCode, Json<ErrorEnvelope>)> {
+    backend.login(&request).map(Json).map_err(map_err)
+}
+
+async fn logout(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+) -> Result<Json<LogoutResponse>, (StatusCode, Json<ErrorEnvelope>)> {
+    let token = bearer_token(&headers).map_err(map_err)?;
+    backend.logout(token).map_err(map_err)?;
+    Ok(Json(LogoutResponse { ok: true }))
+}
+
+async fn symbols(
+    State(backend): State<Arc<dyn Backend>>,
+) -> Result<Json<Vec<SymbolView>>, (StatusCode, Json<ErrorEnvelope>)> {
+    Ok(Json(backend.list_symbols()))
+}
+
+#[derive(Debug, Deserialize)]
+struct QuotesQuery {
+    symbols: Option<String>,
+}
+
+async fn quotes(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Query(query): Query<QuotesQuery>,
+) -> Result<Json<Vec<QuoteView>>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).map_err(map_err)?;
+    backend
+        .get_quotes(&session, query.symbols.as_deref())
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn account(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Path(account_id): Path<u64>,
+) -> Result<Json<AccountView>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).map_err(map_err)?;
+    backend
+        .get_account(&session, AccountId::new(account_id))
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn positions(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Path(account_id): Path<u64>,
+) -> Result<Json<Vec<PositionView>>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).map_err(map_err)?;
+    backend
+        .get_positions(&session, AccountId::new(account_id))
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn orders(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Path(account_id): Path<u64>,
+) -> Result<Json<Vec<OrderView>>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).map_err(map_err)?;
+    backend
+        .get_orders(&session, AccountId::new(account_id))
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn place_order(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Json(request): Json<PlaceOrderRequest>,
+) -> Result<Json<OrderResult>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).map_err(map_err)?;
+    let key = idempotency_key(&headers).map_err(map_err)?;
+    backend
+        .place_order(&session, request, &key)
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn close_position(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Path((account_id, symbol)): Path<(u64, String)>,
+    Json(request): Json<ClosePositionRequest>,
+) -> Result<Json<OrderResult>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).map_err(map_err)?;
+    let key = idempotency_key(&headers).map_err(map_err)?;
+    backend
+        .close_position(&session, AccountId::new(account_id), &symbol, request, &key)
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn deposit(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Path(account_id): Path<u64>,
+    Json(request): Json<DepositRequest>,
+) -> Result<Json<AccountView>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).map_err(map_err)?;
+    let key = idempotency_key(&headers).map_err(map_err)?;
+    backend
+        .deposit(&session, AccountId::new(account_id), request, &key)
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn withdraw(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Path(account_id): Path<u64>,
+    Json(request): Json<WithdrawRequest>,
+) -> Result<Json<AccountView>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).map_err(map_err)?;
+    let key = idempotency_key(&headers).map_err(map_err)?;
+    backend
+        .withdraw(&session, AccountId::new(account_id), request, &key)
+        .map(Json)
+        .map_err(map_err)
+}
+
+/// Build the Axum router for the MVP Web API.
+pub fn router(backend: Arc<dyn Backend>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
+        .route("/v1/auth/login", post(login))
+        .route("/v1/auth/logout", post(logout))
+        .route("/v1/symbols", get(symbols))
+        .route("/v1/quotes", get(quotes))
+        .route("/v1/accounts/{account_id}", get(account))
+        .route("/v1/accounts/{account_id}/positions", get(positions))
+        .route("/v1/accounts/{account_id}/orders", get(orders))
+        .route(
+            "/v1/accounts/{account_id}/positions/{symbol}/close",
+            post(close_position),
+        )
+        .route("/v1/orders", post(place_order))
+        .route("/v1/admin/accounts/{account_id}/deposit", post(deposit))
+        .route("/v1/admin/accounts/{account_id}/withdraw", post(withdraw))
+        .with_state(backend)
+}
