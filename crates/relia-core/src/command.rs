@@ -1,11 +1,12 @@
 //! Versioned command envelope and command catalog.
 
 use relia_types::{
-    AccountId, ChallengeId, ErrorCode, Money, OrderId, Price, Qty, ShardId, SymbolId, TenantId,
+    AccountId, ChallengeId, ErrorCode, GroupId, Money, OrderId, Price, Qty, ShardId, SymbolId,
+    TenantId,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::state::{ChallengeRules, OrderType, Side, TimeInForce};
+use crate::state::{ChallengeRules, OrderType, OverrideConfig, Side, SymbolSpec, TimeInForce};
 
 /// Current command envelope version.
 pub const COMMAND_VERSION: u16 = 1;
@@ -123,6 +124,37 @@ pub enum Command {
         clear_sl: bool,
         clear_tp: bool,
     },
+    /// Recorded conversion-rate stream input.
+    RecordConversionRate {
+        base_currency: String,
+        quote_currency: String,
+        rate: Price,
+        rate_seq: u64,
+        source_ts_micros: u64,
+        accepted: bool,
+    },
+    /// Register or update a symbol contract specification.
+    ConfigureSymbol {
+        spec: SymbolSpec,
+        reason: String,
+    },
+    /// Configure group-level overrides.
+    ConfigureGroup {
+        group_id: GroupId,
+        config: OverrideConfig,
+        reason: String,
+    },
+    /// Configure broker-level overrides.
+    ConfigureBroker {
+        config: OverrideConfig,
+        reason: String,
+    },
+    /// Configure account-level overrides.
+    ConfigureAccountOverrides {
+        account_id: AccountId,
+        config: OverrideConfig,
+        reason: String,
+    },
 }
 
 impl Command {
@@ -152,6 +184,11 @@ impl Command {
             Self::PlaceOrderV2 { .. } => "PlaceOrderV2",
             Self::ModifyOrder { .. } => "ModifyOrder",
             Self::ModifyOrderV2 { .. } => "ModifyOrderV2",
+            Self::RecordConversionRate { .. } => "RecordConversionRate",
+            Self::ConfigureSymbol { .. } => "ConfigureSymbol",
+            Self::ConfigureGroup { .. } => "ConfigureGroup",
+            Self::ConfigureBroker { .. } => "ConfigureBroker",
+            Self::ConfigureAccountOverrides { .. } => "ConfigureAccountOverrides",
         }
     }
 }

@@ -27,6 +27,12 @@ fn eurusd_spec() -> SymbolSpec {
         frozen: false,
         stops_level_ticks: 0,
         freeze_level_ticks: 0,
+        asset_class: crate::AssetClass::Fx,
+        spread_markup_bps: 0,
+        price_rounding: crate::PriceRounding::HalfEven,
+        execution_profile: crate::ExecutionProfile::Market,
+        spike_filter: crate::SpikeFilterConfig::default(),
+        version: 1,
     }
 }
 

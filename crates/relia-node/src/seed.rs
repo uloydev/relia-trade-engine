@@ -4,7 +4,10 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use relia_core::{Side, SymbolSpec, TradingCalendar};
+use relia_core::{
+    AssetClass, ExecutionProfile, PriceRounding, Side, SpikeFilterConfig, SymbolSpec,
+    TradingCalendar,
+};
 use relia_types::{Money, Price, Qty, ShardId, SymbolId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -126,6 +129,12 @@ fn spec(
     step: &str,
     contract_size: i64,
 ) -> SymbolSpec {
+    let asset_class = match id {
+        1004 => AssetClass::Commodity,
+        1005 => AssetClass::Index,
+        1006 => AssetClass::Crypto,
+        _ => AssetClass::Fx,
+    };
     SymbolSpec {
         symbol_id: SymbolId::new(id),
         symbol: symbol.into(),
@@ -155,6 +164,12 @@ fn spec(
         frozen: false,
         stops_level_ticks: 0,
         freeze_level_ticks: 0,
+        asset_class,
+        spread_markup_bps: 0,
+        price_rounding: PriceRounding::HalfEven,
+        execution_profile: ExecutionProfile::Market,
+        spike_filter: SpikeFilterConfig::standard(),
+        version: 1,
     }
 }
 

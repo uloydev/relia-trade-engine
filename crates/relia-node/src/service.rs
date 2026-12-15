@@ -11,10 +11,10 @@ use async_trait::async_trait;
 use openraft::error::{ClientWriteError, RaftError};
 use openraft::{BasicNode, Raft};
 use relia_api::{
-    AccountView, ApiError, Backend, ChallengeRulesRequest, ChallengeView, ClosePositionRequest,
-    DepositRequest, LoginRequest, LoginResponse, ModifyOrderRequest, OrderResult, OrderView,
-    PlaceOrderRequest, PositionView, QuoteView, Session, StartChallengeRequest, SymbolView,
-    WithdrawRequest,
+    AccountView, ApiError, Backend, BarView, ChallengeRulesRequest, ChallengeView,
+    ClosePositionRequest, DepositRequest, LoginRequest, LoginResponse, ModifyOrderRequest,
+    OrderResult, OrderView, PlaceOrderRequest, PositionView, QuoteView, Session,
+    StartChallengeRequest, SymbolView, WithdrawRequest,
 };
 use relia_core::{
     Challenge, ChallengePhase, ChallengeRules, Clock, Command, CommandEnvelope, CommandResponse,
@@ -416,11 +416,49 @@ async fn seed_raft(
         return Err(NodeError::Seed(format!("seed deposit rejected: {code}")));
     }
 
+    for (index, (base, quote_ccy, rate, scale)) in [
+        ("EUR", "USD", "1.08433", 5u8),
+        ("USD", "EUR", "0.92223", 5),
+        ("GBP", "USD", "1.27116", 5),
+        ("USD", "GBP", "0.78668", 5),
+        ("USD", "JPY", "149.52400", 5),
+        ("JPY", "USD", "0.00669", 5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rate = relia_types::Price::parse(rate, scale)
+            .map_err(|e| NodeError::Seed(format!("seed rate parse: {e}")))?;
+        let command = CommandEnvelope {
+            v: COMMAND_VERSION,
+            command_id: format!("seed-rate-{}", index + 1),
+            idempotency_key: String::new(),
+            tenant_id: tenant,
+            shard_id: demo_shard(),
+            account_id: None,
+            issued_at_micros: ts_micros,
+            payload: Command::RecordConversionRate {
+                base_currency: base.into(),
+                quote_currency: quote_ccy.into(),
+                rate,
+                rate_seq: 1,
+                source_ts_micros: ts_micros,
+                accepted: true,
+            },
+        };
+        let response = write_raft_command(raft, command, ts_micros).await?;
+        if let Some(code) = response.code {
+            return Err(NodeError::Seed(format!(
+                "seed conversion rate rejected: {code}"
+            )));
+        }
+    }
+
     for (index, base) in quote_bases().into_iter().enumerate() {
         let (bid, ask, source_ts) = synthetic_quote(&base, 1, ts_micros);
         let quote = CommandEnvelope {
             v: COMMAND_VERSION,
-            command_id: format!("seed-{}", index + 3),
+            command_id: format!("seed-quote-{}", index + 1),
             idempotency_key: String::new(),
             tenant_id: tenant,
             shard_id: demo_shard(),
@@ -799,6 +837,31 @@ fn symbol_view(spec: &SymbolSpec, now: Timestamp) -> SymbolView {
         stops_level_ticks: spec.stops_level_ticks,
         freeze_level_ticks: spec.freeze_level_ticks,
         frozen: spec.frozen,
+        asset_class: match spec.asset_class {
+            relia_core::AssetClass::Fx => "fx",
+            relia_core::AssetClass::Index => "index",
+            relia_core::AssetClass::Commodity => "commodity",
+            relia_core::AssetClass::Crypto => "crypto",
+            relia_core::AssetClass::Future => "future",
+        }
+        .into(),
+        profit_currency: spec.profit_currency.clone(),
+        margin_currency: spec.margin_currency.clone(),
+        spread_markup_bps: spec.spread_markup_bps,
+        price_rounding: match spec.price_rounding {
+            relia_core::PriceRounding::HalfEven => "half_even",
+            relia_core::PriceRounding::HalfUp => "half_up",
+            relia_core::PriceRounding::Down => "down",
+        }
+        .into(),
+        execution_profile: match spec.execution_profile {
+            relia_core::ExecutionProfile::Instant => "instant",
+            relia_core::ExecutionProfile::Request => "request",
+            relia_core::ExecutionProfile::Market => "market",
+            relia_core::ExecutionProfile::Exchange => "exchange",
+        }
+        .into(),
+        version: spec.version,
     }
 }
 
@@ -1331,6 +1394,59 @@ impl Backend for NodeService {
                     ));
                 }
             }
+            Ok(out)
+        })
+    }
+
+    async fn get_bars(
+        &self,
+        session: &Session,
+        symbols: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<BarView>, ApiError> {
+        let limit = limit.unwrap_or(200).clamp(1, 1000);
+        self.with_state(|state| {
+            let wanted: Option<Vec<SymbolId>> = match symbols {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let mut ids = Vec::new();
+                    for part in raw.split(',') {
+                        let name = part.trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let id = symbol_id_by_name(state, name)
+                            .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
+                        ids.push(id);
+                    }
+                    Some(ids)
+                }
+                _ => None,
+            };
+            let mut out = Vec::new();
+            for (symbol_id, bars) in &state.bars {
+                if let Some(ids) = &wanted {
+                    if !ids.contains(symbol_id) {
+                        continue;
+                    }
+                }
+                let Some(spec) = state.symbols.get(symbol_id) else {
+                    continue;
+                };
+                let recent: Vec<_> = bars.values().rev().take(limit).collect();
+                for bar in recent.into_iter().rev() {
+                    out.push(BarView {
+                        symbol_id: symbol_id.get(),
+                        symbol: spec.symbol.clone(),
+                        start_micros: bar.start_micros.as_micros(),
+                        open: bar.open.to_string(),
+                        high: bar.high.to_string(),
+                        low: bar.low.to_string(),
+                        close: bar.close.to_string(),
+                        volume: bar.volume,
+                    });
+                }
+            }
+            let _ = session;
             Ok(out)
         })
     }

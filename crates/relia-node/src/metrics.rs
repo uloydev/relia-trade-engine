@@ -34,6 +34,9 @@ pub struct NodeMetrics {
     pub command_queue_depth: AtomicU64,
     pub meta_writes: AtomicU64,
     pub save_committed_calls: AtomicU64,
+    pub ticks_rejected: AtomicU64,
+    pub bars_closed: AtomicU64,
+    pub symbols_quarantined: AtomicU64,
     rejections: Mutex<BTreeMap<String, u64>>,
 }
 
@@ -167,6 +170,24 @@ impl NodeMetrics {
             "raft_last_applied {}",
             self.raft_last_applied.load(Ordering::Relaxed)
         );
+        let _ = writeln!(out, "# TYPE ticks_rejected_total counter");
+        let _ = writeln!(
+            out,
+            "ticks_rejected_total {}",
+            self.ticks_rejected.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE bars_closed_total counter");
+        let _ = writeln!(
+            out,
+            "bars_closed_total {}",
+            self.bars_closed.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE symbols_quarantined gauge");
+        let _ = writeln!(
+            out,
+            "symbols_quarantined {}",
+            self.symbols_quarantined.load(Ordering::Relaxed)
+        );
         let _ = writeln!(out, "# TYPE ticks_ingested_total counter");
         let _ = writeln!(
             out,
@@ -216,6 +237,12 @@ impl ApplyObserver for NodeMetrics {
                 }
                 EventPayload::OrderModified { .. } => {
                     self.orders_modified.fetch_add(1, Ordering::Relaxed);
+                }
+                EventPayload::TickRejected { .. } => {
+                    self.ticks_rejected.fetch_add(1, Ordering::Relaxed);
+                }
+                EventPayload::BarClosed { .. } => {
+                    self.bars_closed.fetch_add(1, Ordering::Relaxed);
                 }
                 EventPayload::OrderCancelled { reason, .. } => {
                     self.orders_cancelled.fetch_add(1, Ordering::Relaxed);
@@ -269,6 +296,14 @@ pub(crate) fn refresh_gauges(metrics: &NodeMetrics, state: &State) {
     metrics
         .protective_orders
         .store(protective as u64, Ordering::Relaxed);
+    let quarantined = state
+        .market_states
+        .values()
+        .filter(|market| market.quarantined)
+        .count();
+    metrics
+        .symbols_quarantined
+        .store(quarantined as u64, Ordering::Relaxed);
 }
 #[cfg(test)]
 mod tests {

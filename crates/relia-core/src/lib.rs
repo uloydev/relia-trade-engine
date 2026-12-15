@@ -19,12 +19,14 @@ pub use calendar::{
 pub use command::{Command, CommandEnvelope, CommandResponse, COMMAND_VERSION};
 pub use engine::{Clock, Engine, EventSink, FixedClock, VecSink};
 pub use event::{EventEnvelope, EventPayload, EVENT_VERSION};
-pub use risk::{unrealized_pnl, FixedLeverage, MarginModel};
+pub use risk::{convert_money, round_div, unrealized_pnl, FixedLeverage, MarginModel};
 pub use state::{
-    margin_level_bps, Account, AccountStatus, Challenge, ChallengePhase, ChallengeRules, Deal,
-    IdempotencyRecord, LedgerAccount, LedgerTransaction, Order, OrderState, OrderType, Position,
-    Posting, QuoteState, RiskConfig, RuleCode, Side, State, SymbolSpec, TimeInForce,
-    CORE_SCHEMA_VERSION, MONEY_SCALE, STALE_AFTER_MICROS,
+    margin_level_bps, Account, AccountStatus, AssetClass, Bar, Challenge, ChallengePhase,
+    ChallengeRules, ConversionLeg, ConversionRate, Deal, ExecutionProfile, IdempotencyRecord,
+    LedgerAccount, LedgerTransaction, Order, OrderState, OrderType, OverrideConfig, Position,
+    Posting, PriceRounding, QuoteState, RiskConfig, RuleCode, Side, SpikeFilterConfig, State,
+    SymbolMarketState, SymbolSpec, TimeInForce, BAR_INTERVAL_MICROS, CORE_SCHEMA_VERSION,
+    FX_STALE_AFTER_MICROS, MONEY_SCALE, STALE_AFTER_MICROS,
 };
 pub use upcast::{upcast_v0_to_v1, upcast_v1, EventEnvelopeV0, LegacyAccountOpenedV0, UpcastError};
 

@@ -5,9 +5,9 @@ use relia_types::{AccountId, ChallengeId, OrderId};
 
 use crate::error::ApiError;
 use crate::model::{
-    AccountView, ChallengeView, ClosePositionRequest, DepositRequest, LoginRequest, LoginResponse,
-    ModifyOrderRequest, OrderResult, OrderView, PlaceOrderRequest, PositionView, QuoteView,
-    Session, StartChallengeRequest, SymbolView, WithdrawRequest,
+    AccountView, BarView, ChallengeView, ClosePositionRequest, DepositRequest, LoginRequest,
+    LoginResponse, ModifyOrderRequest, OrderResult, OrderView, PlaceOrderRequest, PositionView,
+    QuoteView, Session, StartChallengeRequest, SymbolView, WithdrawRequest,
 };
 
 /// Everything the HTTP adapter needs from the node.
@@ -37,6 +37,12 @@ pub trait Backend: Send + Sync + 'static {
         session: &Session,
         symbols: Option<&str>,
     ) -> Result<Vec<QuoteView>, ApiError>;
+    async fn get_bars(
+        &self,
+        session: &Session,
+        symbols: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<BarView>, ApiError>;
     async fn place_order(
         &self,
         session: &Session,

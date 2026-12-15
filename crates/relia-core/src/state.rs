@@ -12,11 +12,15 @@ use crate::calendar::TradingCalendar;
 use crate::command::CommandResponse;
 
 /// Schema version of the serialized state.
-pub const CORE_SCHEMA_VERSION: u32 = 5;
+pub const CORE_SCHEMA_VERSION: u32 = 6;
 /// Account currency scale in the MVP (USD cents).
 pub const MONEY_SCALE: u8 = 2;
 /// Quotes older than this are stale and block new orders.
 pub const STALE_AFTER_MICROS: u64 = 3_000_000;
+/// Conversion rates older than this use the last good rate (stale warning path).
+pub const FX_STALE_AFTER_MICROS: u64 = 30_000_000;
+/// Closed OHLCV bar interval in microseconds.
+pub const BAR_INTERVAL_MICROS: u64 = 60_000_000;
 /// Margin call at 100% margin level.
 pub const DEFAULT_MARGIN_CALL_BPS: i64 = 10_000;
 /// Stop-out at 50% margin level.
@@ -56,6 +60,126 @@ pub enum OrderType {
     Limit,
     Stop,
     StopLimit,
+}
+
+/// Contract asset class from the symbol registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetClass {
+    #[default]
+    Fx,
+    Index,
+    Commodity,
+    Crypto,
+    Future,
+}
+
+/// Rounding mode for explicit price/markup boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceRounding {
+    #[default]
+    HalfEven,
+    HalfUp,
+    Down,
+}
+
+/// Execution profile in the symbol contract specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionProfile {
+    Instant,
+    Request,
+    #[default]
+    Market,
+    Exchange,
+}
+
+/// Per-symbol spike-filter configuration. `max_jump_ticks == 0` disables filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpikeFilterConfig {
+    pub max_jump_ticks: u32,
+    pub jump_window_micros: u64,
+    pub min_confirm: u32,
+    pub freeze_after: u32,
+}
+
+impl Default for SpikeFilterConfig {
+    fn default() -> Self {
+        Self {
+            max_jump_ticks: 0,
+            jump_window_micros: 1_000_000,
+            min_confirm: 2,
+            freeze_after: 5,
+        }
+    }
+}
+
+impl SpikeFilterConfig {
+    /// Reference configuration matching `docs/25-configuration.md` defaults.
+    pub fn standard() -> Self {
+        Self {
+            max_jump_ticks: 50,
+            jump_window_micros: 1_000_000,
+            min_confirm: 2,
+            freeze_after: 5,
+        }
+    }
+}
+
+/// Override layer for broker/group/account calendar, expiry, markup, and rounding.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverrideConfig {
+    pub spread_markup_bps: Option<u32>,
+    pub price_rounding: Option<PriceRounding>,
+    pub calendar: Option<TradingCalendar>,
+    pub gtc_max_age_days: Option<u32>,
+}
+
+/// Sequenced conversion rate: 1 unit of base currency equals `rate` units of quote currency.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversionRate {
+    pub base_currency: String,
+    pub quote_currency: String,
+    pub rate: Price,
+    pub rate_seq: u64,
+    pub source_ts_micros: Timestamp,
+    pub last_update_micros: Timestamp,
+}
+
+/// Auditable FX conversion leg attached to a balanced account-currency ledger transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversionLeg {
+    pub txn_id: TxnId,
+    pub account_id: AccountId,
+    pub from_currency: String,
+    pub to_currency: String,
+    pub from_amount: Money,
+    pub to_amount: Money,
+    pub rate: Price,
+}
+
+/// One-minute OHLCV bar built deterministically from accepted quotes. Volume is tick count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bar {
+    pub symbol_id: SymbolId,
+    pub start_micros: Timestamp,
+    pub open: Price,
+    pub high: Price,
+    pub low: Price,
+    pub close: Price,
+    pub volume: u64,
+}
+
+/// Deterministic per-symbol market-data filter and current bar state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolMarketState {
+    pub held_quote: Option<QuoteState>,
+    pub held_confirmations: u32,
+    pub consecutive_rejects: u32,
+    pub quarantined: bool,
+    pub rejected_ticks: u64,
+    pub current_bar: Option<Bar>,
 }
 
 /// Time in force for pending and immediate orders.
@@ -147,6 +271,12 @@ pub struct SymbolSpec {
     pub frozen: bool,
     pub stops_level_ticks: u32,
     pub freeze_level_ticks: u32,
+    pub asset_class: AssetClass,
+    pub spread_markup_bps: u32,
+    pub price_rounding: PriceRounding,
+    pub execution_profile: ExecutionProfile,
+    pub spike_filter: SpikeFilterConfig,
+    pub version: u32,
 }
 
 /// Last accepted quote for a symbol.
@@ -347,6 +477,20 @@ pub struct State {
     pub client_orders: BTreeMap<AccountId, BTreeMap<String, OrderId>>,
     /// Accounts with an open position per symbol.
     pub position_holders: BTreeMap<SymbolId, BTreeSet<AccountId>>,
+    /// Conversion rates keyed by `\"BASE/QUOTE\"`.
+    pub conversion_rates: BTreeMap<String, ConversionRate>,
+    /// Group-level override layers.
+    pub groups: BTreeMap<GroupId, OverrideConfig>,
+    /// Broker-level override layer.
+    pub broker_overrides: OverrideConfig,
+    /// Account-level override layers.
+    pub account_overrides: BTreeMap<AccountId, OverrideConfig>,
+    /// Spike filter and bar aggregation state per symbol.
+    pub market_states: BTreeMap<SymbolId, SymbolMarketState>,
+    /// Closed one-minute OHLCV bars per symbol keyed by bucket start.
+    pub bars: BTreeMap<SymbolId, BTreeMap<Timestamp, Bar>>,
+    /// Auditable FX conversion legs keyed by transaction id.
+    pub fx_conversions: BTreeMap<[u8; 16], ConversionLeg>,
 }
 
 impl State {
@@ -374,6 +518,13 @@ impl State {
             expiry_schedule: BTreeMap::new(),
             client_orders: BTreeMap::new(),
             position_holders: BTreeMap::new(),
+            conversion_rates: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            broker_overrides: OverrideConfig::default(),
+            account_overrides: BTreeMap::new(),
+            market_states: BTreeMap::new(),
+            bars: BTreeMap::new(),
+            fx_conversions: BTreeMap::new(),
         }
     }
 

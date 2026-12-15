@@ -228,4 +228,57 @@ pub enum EventPayload {
         expires_at_micros: Option<u64>,
         triggered: bool,
     },
+    ConversionRateRecorded {
+        base_currency: String,
+        quote_currency: String,
+        rate: Price,
+        rate_seq: u64,
+        source_ts_micros: Timestamp,
+        accepted: bool,
+    },
+    ConversionRateStale {
+        base_currency: String,
+        quote_currency: String,
+        age_ms: u64,
+    },
+    ConversionApplied {
+        txn_id: TxnId,
+        account_id: AccountId,
+        from_currency: String,
+        to_currency: String,
+        from_amount: Money,
+        to_amount: Money,
+        rate: Price,
+    },
+    SymbolConfigured {
+        symbol_id: SymbolId,
+        symbol: String,
+        version: u32,
+        reason: String,
+    },
+    GroupConfigured {
+        group_id: GroupId,
+        reason: String,
+    },
+    BrokerConfigured {
+        reason: String,
+    },
+    AccountOverridesConfigured {
+        account_id: AccountId,
+        reason: String,
+    },
+    TickRejected {
+        symbol_id: SymbolId,
+        quote_seq: u64,
+        reason: String,
+    },
+    BarClosed {
+        symbol_id: SymbolId,
+        start_micros: Timestamp,
+        open: Price,
+        high: Price,
+        low: Price,
+        close: Price,
+        volume: u64,
+    },
 }

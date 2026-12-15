@@ -41,6 +41,12 @@ fn spec_with(
         frozen: false,
         stops_level_ticks,
         freeze_level_ticks,
+        asset_class: relia_core::AssetClass::Fx,
+        spread_markup_bps: 0,
+        price_rounding: relia_core::PriceRounding::HalfEven,
+        execution_profile: relia_core::ExecutionProfile::Market,
+        spike_filter: relia_core::SpikeFilterConfig::default(),
+        version: 1,
     }
 }
 

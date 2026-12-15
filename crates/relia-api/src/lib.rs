@@ -129,6 +129,25 @@ async fn quotes(
         .map_err(map_err)
 }
 
+#[derive(Debug, Deserialize)]
+struct BarsQuery {
+    symbols: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn bars(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Query(query): Query<BarsQuery>,
+) -> Result<Json<Vec<BarView>>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
+    backend
+        .get_bars(&session, query.symbols.as_deref(), query.limit)
+        .await
+        .map(Json)
+        .map_err(map_err)
+}
+
 async fn account(
     State(backend): State<Arc<dyn Backend>>,
     headers: HeaderMap,
@@ -321,6 +340,7 @@ pub fn router(backend: Arc<dyn Backend>) -> Router {
         .route("/v1/auth/logout", post(logout))
         .route("/v1/symbols", get(symbols))
         .route("/v1/quotes", get(quotes))
+        .route("/v1/bars", get(bars))
         .route("/v1/accounts/{account_id}", get(account))
         .route("/v1/accounts/{account_id}/positions", get(positions))
         .route("/v1/accounts/{account_id}/orders", get(orders))

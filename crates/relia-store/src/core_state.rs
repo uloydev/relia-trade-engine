@@ -13,9 +13,10 @@ use openraft::{
 use std::collections::BTreeMap;
 
 use relia_core::{
-    apply_command, Account, Challenge, Command, CommandEnvelope, CommandResponse, Deal,
-    EventEnvelope, IdempotencyRecord, LedgerTransaction, Order, OrderState, OrderType, QuoteState,
-    RiskConfig, Side, State, SymbolSpec, TimeInForce, TradingCalendar, CORE_SCHEMA_VERSION,
+    apply_command, Account, AssetClass, Challenge, Command, CommandEnvelope, CommandResponse, Deal,
+    EventEnvelope, ExecutionProfile, IdempotencyRecord, LedgerTransaction, Order, OrderState,
+    OrderType, PriceRounding, QuoteState, RiskConfig, Side, SpikeFilterConfig, State, SymbolSpec,
+    TimeInForce, TradingCalendar, CORE_SCHEMA_VERSION,
 };
 use relia_types::{
     AccountId, ChallengeId, DealId, ErrorCode, Money, OrderId, Price, Qty, Seq, ShardId, SymbolId,
@@ -220,6 +221,60 @@ struct IdempotencyRecordV4 {
     response: CommandResponse,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SymbolSpecV5 {
+    symbol_id: SymbolId,
+    symbol: String,
+    display_name: String,
+    price_scale: u8,
+    tick_size: Price,
+    qty_scale: u8,
+    min_qty: Qty,
+    max_qty: Qty,
+    qty_step: Qty,
+    contract_size: i64,
+    profit_currency: String,
+    margin_currency: String,
+    calendar: TradingCalendar,
+    frozen: bool,
+    stops_level_ticks: u32,
+    freeze_level_ticks: u32,
+}
+
+fn upcast_symbol_v5(spec: SymbolSpecV5) -> SymbolSpec {
+    SymbolSpec {
+        symbol_id: spec.symbol_id,
+        symbol: spec.symbol,
+        display_name: spec.display_name,
+        price_scale: spec.price_scale,
+        tick_size: spec.tick_size,
+        qty_scale: spec.qty_scale,
+        min_qty: spec.min_qty,
+        max_qty: spec.max_qty,
+        qty_step: spec.qty_step,
+        contract_size: spec.contract_size,
+        profit_currency: spec.profit_currency,
+        margin_currency: spec.margin_currency,
+        calendar: spec.calendar,
+        frozen: spec.frozen,
+        stops_level_ticks: spec.stops_level_ticks,
+        freeze_level_ticks: spec.freeze_level_ticks,
+        asset_class: AssetClass::Fx,
+        spread_markup_bps: 0,
+        price_rounding: PriceRounding::HalfEven,
+        execution_profile: ExecutionProfile::Market,
+        spike_filter: SpikeFilterConfig::default(),
+        version: 1,
+    }
+}
+
+fn upcast_symbols_v5(symbols: BTreeMap<SymbolId, SymbolSpecV5>) -> BTreeMap<SymbolId, SymbolSpec> {
+    symbols
+        .into_iter()
+        .map(|(id, spec)| (id, upcast_symbol_v5(spec)))
+        .collect()
+}
+
 fn upcast_idempotency(
     old: BTreeMap<String, IdempotencyRecordV4>,
 ) -> BTreeMap<String, IdempotencyRecord> {
@@ -300,7 +355,7 @@ struct StateV2 {
     next_ledger_id: u64,
     next_challenge_id: u64,
     accounts: BTreeMap<AccountId, Account>,
-    symbols: BTreeMap<SymbolId, SymbolSpec>,
+    symbols: BTreeMap<SymbolId, SymbolSpecV5>,
     quotes: BTreeMap<SymbolId, QuoteState>,
     orders: BTreeMap<OrderId, OrderV2>,
     deals: BTreeMap<DealId, Deal>,
@@ -364,7 +419,7 @@ impl StateV2 {
             next_ledger_id: self.next_ledger_id,
             next_challenge_id: self.next_challenge_id,
             accounts: self.accounts,
-            symbols: self.symbols,
+            symbols: upcast_symbols_v5(self.symbols),
             quotes: self.quotes,
             orders,
             deals: self.deals,
@@ -376,6 +431,13 @@ impl StateV2 {
             expiry_schedule: self.expiry_schedule,
             client_orders: BTreeMap::new(),
             position_holders: BTreeMap::new(),
+            conversion_rates: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            broker_overrides: relia_core::OverrideConfig::default(),
+            account_overrides: BTreeMap::new(),
+            market_states: BTreeMap::new(),
+            bars: BTreeMap::new(),
+            fx_conversions: BTreeMap::new(),
         };
         state.rebuild_pending_indexes();
         state.rebuild_client_order_index();
@@ -395,7 +457,7 @@ struct StateV3 {
     next_ledger_id: u64,
     next_challenge_id: u64,
     accounts: BTreeMap<AccountId, Account>,
-    symbols: BTreeMap<SymbolId, SymbolSpec>,
+    symbols: BTreeMap<SymbolId, SymbolSpecV5>,
     quotes: BTreeMap<SymbolId, QuoteState>,
     orders: BTreeMap<OrderId, Order>,
     deals: BTreeMap<DealId, Deal>,
@@ -426,7 +488,7 @@ impl StateV3 {
             next_ledger_id: self.next_ledger_id,
             next_challenge_id: self.next_challenge_id,
             accounts: self.accounts,
-            symbols: self.symbols,
+            symbols: upcast_symbols_v5(self.symbols),
             quotes: self.quotes,
             orders: self.orders,
             deals: self.deals,
@@ -438,6 +500,13 @@ impl StateV3 {
             expiry_schedule: self.expiry_schedule,
             client_orders: BTreeMap::new(),
             position_holders: BTreeMap::new(),
+            conversion_rates: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            broker_overrides: relia_core::OverrideConfig::default(),
+            account_overrides: BTreeMap::new(),
+            market_states: BTreeMap::new(),
+            bars: BTreeMap::new(),
+            fx_conversions: BTreeMap::new(),
         };
         state.rebuild_pending_indexes();
         state.rebuild_client_order_index();
@@ -457,7 +526,7 @@ struct StateV4 {
     next_ledger_id: u64,
     next_challenge_id: u64,
     accounts: BTreeMap<AccountId, Account>,
-    symbols: BTreeMap<SymbolId, SymbolSpec>,
+    symbols: BTreeMap<SymbolId, SymbolSpecV5>,
     quotes: BTreeMap<SymbolId, QuoteState>,
     orders: BTreeMap<OrderId, Order>,
     deals: BTreeMap<DealId, Deal>,
@@ -489,7 +558,7 @@ impl StateV4 {
             next_ledger_id: self.next_ledger_id,
             next_challenge_id: self.next_challenge_id,
             accounts: self.accounts,
-            symbols: self.symbols,
+            symbols: upcast_symbols_v5(self.symbols),
             quotes: self.quotes,
             orders: self.orders,
             deals: self.deals,
@@ -501,6 +570,84 @@ impl StateV4 {
             expiry_schedule: self.expiry_schedule,
             client_orders: self.client_orders,
             position_holders: BTreeMap::new(),
+            conversion_rates: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            broker_overrides: relia_core::OverrideConfig::default(),
+            account_overrides: BTreeMap::new(),
+            market_states: BTreeMap::new(),
+            bars: BTreeMap::new(),
+            fx_conversions: BTreeMap::new(),
+        };
+        state.rebuild_pending_indexes();
+        state.rebuild_client_order_index();
+        state.rebuild_position_holders();
+        state
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StateV5 {
+    schema_version: u32,
+    shard_id: ShardId,
+    last_seq: Seq,
+    next_account_id: u64,
+    next_order_id: u64,
+    next_deal_id: u64,
+    next_ledger_id: u64,
+    next_challenge_id: u64,
+    accounts: BTreeMap<AccountId, Account>,
+    symbols: BTreeMap<SymbolId, SymbolSpecV5>,
+    quotes: BTreeMap<SymbolId, QuoteState>,
+    orders: BTreeMap<OrderId, Order>,
+    deals: BTreeMap<DealId, Deal>,
+    ledger: Vec<LedgerTransaction>,
+    idempotency: BTreeMap<String, IdempotencyRecord>,
+    challenges: BTreeMap<ChallengeId, Challenge>,
+    risk: RiskConfig,
+    pending_by_symbol: BTreeMap<SymbolId, std::collections::BTreeSet<OrderId>>,
+    expiry_schedule: BTreeMap<Timestamp, std::collections::BTreeSet<OrderId>>,
+    client_orders: BTreeMap<AccountId, BTreeMap<String, OrderId>>,
+    position_holders: BTreeMap<SymbolId, std::collections::BTreeSet<AccountId>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CoreStateDataV5 {
+    last_applied: Option<LogId<u64>>,
+    last_membership: StoredMembership<u64, BasicNode>,
+    state: StateV5,
+}
+
+impl StateV5 {
+    fn upcast(self) -> State {
+        let mut state = State {
+            schema_version: CORE_SCHEMA_VERSION,
+            shard_id: self.shard_id,
+            last_seq: self.last_seq,
+            next_account_id: self.next_account_id,
+            next_order_id: self.next_order_id,
+            next_deal_id: self.next_deal_id,
+            next_ledger_id: self.next_ledger_id,
+            next_challenge_id: self.next_challenge_id,
+            accounts: self.accounts,
+            symbols: upcast_symbols_v5(self.symbols),
+            quotes: self.quotes,
+            orders: self.orders,
+            deals: self.deals,
+            ledger: self.ledger,
+            idempotency: self.idempotency,
+            challenges: self.challenges,
+            risk: self.risk,
+            pending_by_symbol: self.pending_by_symbol,
+            expiry_schedule: self.expiry_schedule,
+            client_orders: self.client_orders,
+            position_holders: self.position_holders,
+            conversion_rates: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            broker_overrides: relia_core::OverrideConfig::default(),
+            account_overrides: BTreeMap::new(),
+            market_states: BTreeMap::new(),
+            bars: BTreeMap::new(),
+            fx_conversions: BTreeMap::new(),
         };
         state.rebuild_pending_indexes();
         state.rebuild_client_order_index();
@@ -539,6 +686,12 @@ impl StateV1 {
                         frozen: spec.frozen,
                         stops_level_ticks: 0,
                         freeze_level_ticks: 0,
+                        asset_class: AssetClass::Fx,
+                        spread_markup_bps: 0,
+                        price_rounding: PriceRounding::HalfEven,
+                        execution_profile: ExecutionProfile::Market,
+                        spike_filter: SpikeFilterConfig::default(),
+                        version: 1,
                     },
                 )
             })
@@ -621,6 +774,13 @@ impl StateV1 {
             expiry_schedule: BTreeMap::new(),
             client_orders: BTreeMap::new(),
             position_holders: BTreeMap::new(),
+            conversion_rates: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            broker_overrides: relia_core::OverrideConfig::default(),
+            account_overrides: BTreeMap::new(),
+            market_states: BTreeMap::new(),
+            bars: BTreeMap::new(),
+            fx_conversions: BTreeMap::new(),
         };
         state.rebuild_pending_indexes();
         state.rebuild_client_order_index();
@@ -749,7 +909,20 @@ fn decode_state_data_version(
                 Some(hash),
             ))
         }
-        5 => Ok((decode_state_data(body)?, None)),
+        5 => {
+            let legacy: CoreStateDataV5 = postcard::from_bytes(body)
+                .map_err(|e| StoreError::CorruptSnapshot(format!("v5 core state decode: {e}")))?;
+            let hash = legacy_state_hash(&legacy.state)?;
+            Ok((
+                CoreStateData {
+                    last_applied: legacy.last_applied,
+                    last_membership: legacy.last_membership,
+                    state: legacy.state.upcast(),
+                },
+                Some(hash),
+            ))
+        }
+        6 => Ok((decode_state_data(body)?, None)),
         other => Err(StoreError::CorruptSnapshot(format!(
             "unsupported core schema version {other}"
         ))),
@@ -759,6 +932,13 @@ fn decode_state_data_version(
 fn decode_state_data_compat(body: &[u8]) -> Result<CoreStateData, StoreError> {
     if let Ok(data) = decode_state_data(body) {
         return Ok(data);
+    }
+    if let Ok(legacy_v5) = postcard::from_bytes::<CoreStateDataV5>(body) {
+        return Ok(CoreStateData {
+            last_applied: legacy_v5.last_applied,
+            last_membership: legacy_v5.last_membership,
+            state: legacy_v5.state.upcast(),
+        });
     }
     if let Ok(legacy_v4) = postcard::from_bytes::<CoreStateDataV4>(body) {
         return Ok(CoreStateData {
@@ -1129,6 +1309,12 @@ mod tests {
             frozen: false,
             stops_level_ticks: 0,
             freeze_level_ticks: 0,
+            asset_class: AssetClass::Fx,
+            spread_markup_bps: 0,
+            price_rounding: PriceRounding::HalfEven,
+            execution_profile: ExecutionProfile::Market,
+            spike_filter: SpikeFilterConfig::default(),
+            version: 1,
         });
         state
     }
@@ -1252,6 +1438,61 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("contiguous"));
     }
+    fn downcast_symbol_v5(spec: &SymbolSpec) -> SymbolSpecV5 {
+        SymbolSpecV5 {
+            symbol_id: spec.symbol_id,
+            symbol: spec.symbol.clone(),
+            display_name: spec.display_name.clone(),
+            price_scale: spec.price_scale,
+            tick_size: spec.tick_size,
+            qty_scale: spec.qty_scale,
+            min_qty: spec.min_qty,
+            max_qty: spec.max_qty,
+            qty_step: spec.qty_step,
+            contract_size: spec.contract_size,
+            profit_currency: spec.profit_currency.clone(),
+            margin_currency: spec.margin_currency.clone(),
+            calendar: spec.calendar.clone(),
+            frozen: spec.frozen,
+            stops_level_ticks: spec.stops_level_ticks,
+            freeze_level_ticks: spec.freeze_level_ticks,
+        }
+    }
+
+    fn downcast_symbols_v5(state: &State) -> BTreeMap<SymbolId, SymbolSpecV5> {
+        state
+            .symbols
+            .iter()
+            .map(|(id, spec)| (*id, downcast_symbol_v5(spec)))
+            .collect()
+    }
+
+    fn downcast_state_v5(state: &State) -> StateV5 {
+        StateV5 {
+            schema_version: 5,
+            shard_id: state.shard_id,
+            last_seq: state.last_seq,
+            next_account_id: state.next_account_id,
+            next_order_id: state.next_order_id,
+            next_deal_id: state.next_deal_id,
+            next_ledger_id: state.next_ledger_id,
+            next_challenge_id: state.next_challenge_id,
+            accounts: state.accounts.clone(),
+            symbols: downcast_symbols_v5(state),
+            quotes: state.quotes.clone(),
+            orders: state.orders.clone(),
+            deals: state.deals.clone(),
+            ledger: state.ledger.clone(),
+            idempotency: state.idempotency.clone(),
+            challenges: state.challenges.clone(),
+            risk: state.risk.clone(),
+            pending_by_symbol: state.pending_by_symbol.clone(),
+            expiry_schedule: state.expiry_schedule.clone(),
+            client_orders: state.client_orders.clone(),
+            position_holders: state.position_holders.clone(),
+        }
+    }
+
     fn downcast_state(state: &State, trading_open: bool) -> StateV1 {
         let symbols = state
             .symbols
@@ -1423,7 +1664,7 @@ mod tests {
 
         let mut sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
         let restored = sm.snapshot_view();
-        assert_eq!(restored.schema_version, 5);
+        assert_eq!(restored.schema_version, 6);
         assert_eq!(restored.accounts.len(), 1);
         let spec = &restored.symbols[&SymbolId::new(1001)];
         assert!(spec.calendar.is_open(Timestamp::from_micros(4_000)));
@@ -1471,7 +1712,7 @@ mod tests {
         let snapshot = sm.build_snapshot().await.unwrap();
         assert_eq!(snapshot.meta.last_log_id.unwrap().index, 5);
         let loaded = snapshot_store.load().unwrap().unwrap();
-        assert_eq!(loaded.manifest.schema_version, 5);
+        assert_eq!(loaded.manifest.schema_version, 6);
     }
 
     fn downcast_state_v2(state: &State) -> StateV2 {
@@ -1515,7 +1756,7 @@ mod tests {
             next_ledger_id: state.next_ledger_id,
             next_challenge_id: state.next_challenge_id,
             accounts: state.accounts.clone(),
-            symbols: state.symbols.clone(),
+            symbols: downcast_symbols_v5(state),
             quotes: state.quotes.clone(),
             orders,
             deals: state.deals.clone(),
@@ -1569,7 +1810,7 @@ mod tests {
             .unwrap();
         let sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
         let restored = sm.snapshot_view();
-        assert_eq!(restored.schema_version, 5);
+        assert_eq!(restored.schema_version, 6);
         assert_eq!(restored.orders.len(), 2);
         let pending_order = restored
             .orders
@@ -1749,7 +1990,7 @@ mod tests {
             next_ledger_id: state.next_ledger_id,
             next_challenge_id: state.next_challenge_id,
             accounts: state.accounts.clone(),
-            symbols: state.symbols.clone(),
+            symbols: downcast_symbols_v5(state),
             quotes: state.quotes.clone(),
             orders: state.orders.clone(),
             deals: state.deals.clone(),
@@ -1782,7 +2023,7 @@ mod tests {
             .unwrap();
         let sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
         let restored = sm.snapshot_view();
-        assert_eq!(restored.schema_version, 5);
+        assert_eq!(restored.schema_version, 6);
         let order = restored.orders.values().next().unwrap();
         assert_eq!(
             restored
@@ -1822,7 +2063,7 @@ mod tests {
             next_ledger_id: current.next_ledger_id,
             next_challenge_id: current.next_challenge_id,
             accounts: current.accounts.clone(),
-            symbols: current.symbols.clone(),
+            symbols: downcast_symbols_v5(&current),
             quotes: current.quotes.clone(),
             orders: current.orders.clone(),
             deals: current.deals.clone(),
@@ -1849,7 +2090,7 @@ mod tests {
             .unwrap();
         let sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
         let restored = sm.snapshot_view();
-        assert_eq!(restored.schema_version, 5);
+        assert_eq!(restored.schema_version, 6);
         assert_eq!(
             restored.idempotency["v4-key"].command_fingerprint,
             deposit_command.fingerprint()
@@ -1866,5 +2107,37 @@ mod tests {
                 .and_then(|orders| orders.get("legacy-order")),
             Some(&OrderId::new(1))
         );
+    }
+    #[tokio::test]
+    async fn v5_snapshot_upcasts_to_v6_with_phase_c_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = legacy_state();
+        let legacy = downcast_state_v5(&current);
+        let legacy_hash = legacy_state_hash(&legacy).unwrap();
+        let body = postcard::to_allocvec(&CoreStateDataV5 {
+            last_applied: Some(log_id_from_parts(6, 1)),
+            last_membership: StoredMembership::default(),
+            state: legacy,
+        })
+        .unwrap();
+        SnapshotStore::new(dir.path())
+            .write(
+                SnapshotManifest::new(0, 5, current.last_seq.get(), 6, 1, legacy_hash, 0, "none"),
+                &body,
+            )
+            .unwrap();
+        let sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+        let restored = sm.snapshot_view();
+        assert_eq!(restored.schema_version, 6);
+        assert_eq!(restored.orders.len(), current.orders.len());
+        assert_eq!(restored.accounts.len(), current.accounts.len());
+        assert!(restored.conversion_rates.is_empty());
+        assert!(restored.market_states.is_empty());
+        assert!(restored.bars.is_empty());
+        let spec = restored.symbols.get(&SymbolId::new(1001)).unwrap();
+        assert_eq!(spec.version, 1);
+        assert_eq!(spec.spike_filter.max_jump_ticks, 0);
+        assert_eq!(spec.price_rounding, PriceRounding::HalfEven);
+        assert_eq!(sm.applied().unwrap().0.unwrap().index, 6);
     }
 }

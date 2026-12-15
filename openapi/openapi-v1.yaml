@@ -148,6 +148,44 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /v1/bars:
+    get:
+      tags: [reference]
+      summary: Closed one-minute OHLCV bars
+      parameters:
+        - name: symbols
+          in: query
+          required: false
+          description: Optional comma-separated symbol names.
+          schema:
+            type: string
+            example: EURUSD
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 200
+      responses:
+        '200':
+          description: Bars
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/BarView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Unknown symbol
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /v1/accounts/{account_id}:
     get:
       tags: [accounts]
@@ -721,6 +759,13 @@ components:
         - stops_level_ticks
         - freeze_level_ticks
         - frozen
+        - asset_class
+        - profit_currency
+        - margin_currency
+        - spread_markup_bps
+        - price_rounding
+        - execution_profile
+        - version
       properties:
         symbol_id:
           type: integer

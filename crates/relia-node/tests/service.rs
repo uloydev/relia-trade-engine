@@ -1067,3 +1067,61 @@ async fn batched_quote_tick_writes_single_v2_wal_frame_and_metrics() {
     let replayed = replay_wal_commands(&wal);
     assert_eq!(state_hash(&replayed), before);
 }
+
+#[tokio::test]
+async fn foreign_currency_deposit_conversion_and_bars_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TestClock::at(960_000_000));
+    let service = open(dir.path(), clock.clone()).await;
+    let session = login(&service).await;
+    let account_id = session.account_ids[0];
+    let account = service
+        .deposit(
+            &session,
+            account_id,
+            DepositRequest {
+                amount: "100.00".into(),
+                currency: Some("EUR".into()),
+                reference: Some("fx".into()),
+            },
+            "fx-deposit-eur",
+        )
+        .await
+        .unwrap();
+    assert_eq!(account.balance, "100108.43");
+    let state = service.state_snapshot();
+    assert_eq!(state.fx_conversions.len(), 1);
+    let leg = state.fx_conversions.values().next().unwrap();
+    assert_eq!(leg.from_currency, "EUR");
+    assert_eq!(leg.to_currency, "USD");
+    assert_eq!(leg.to_amount.to_string(), "108.43");
+    let missing = service
+        .deposit(
+            &session,
+            account_id,
+            DepositRequest {
+                amount: "10.00".into(),
+                currency: Some("CHF".into()),
+                reference: Some("missing".into()),
+            },
+            "fx-deposit-chf",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, ErrorCode::NoRate);
+
+    service.tick_quotes(true).await.unwrap();
+    clock.advance(60_000_000);
+    service.tick_quotes(true).await.unwrap();
+    let bars = service
+        .get_bars(&session, Some("EURUSD"), Some(10))
+        .await
+        .unwrap();
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].symbol, "EURUSD");
+    assert_eq!(bars[0].start_micros, 960_000_000);
+    assert!(bars[0].volume >= 2);
+    let metrics = service.metrics().await;
+    assert!(metric_value(&metrics, "bars_closed_total") >= 1);
+    assert_eq!(metric_value(&metrics, "symbols_quarantined"), 0);
+}

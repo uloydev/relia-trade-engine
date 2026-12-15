@@ -56,6 +56,13 @@ pub struct SymbolView {
     pub stops_level_ticks: u32,
     pub freeze_level_ticks: u32,
     pub frozen: bool,
+    pub asset_class: String,
+    pub profit_currency: String,
+    pub margin_currency: String,
+    pub spread_markup_bps: u32,
+    pub price_rounding: String,
+    pub execution_profile: String,
+    pub version: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,6 +77,18 @@ pub struct QuoteView {
     pub last_update_micros: u64,
     pub stale: bool,
     pub change_bps: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BarView {
+    pub symbol_id: u32,
+    pub symbol: String,
+    pub start_micros: u64,
+    pub open: String,
+    pub high: String,
+    pub low: String,
+    pub close: String,
+    pub volume: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

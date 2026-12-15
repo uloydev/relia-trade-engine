@@ -7,13 +7,16 @@ use relia_types::{
     Timestamp, TxnId, TypeError,
 };
 
+use crate::calendar::TradingCalendar;
 use crate::command::{Command, CommandEnvelope, CommandResponse, COMMAND_VERSION};
 use crate::event::{EventEnvelope, EventPayload, EVENT_VERSION};
-use crate::risk::{unrealized_pnl, FixedLeverage, MarginModel};
+use crate::risk::{convert_money, round_div, unrealized_pnl, FixedLeverage, MarginModel};
 use crate::state::{
-    Account, AccountStatus, Challenge, ChallengePhase, Deal, IdempotencyRecord, LedgerAccount,
-    LedgerTransaction, Order, OrderState, OrderType, Position, Posting, QuoteState, RuleCode, Side,
-    State, SymbolSpec, TimeInForce, MONEY_SCALE, STALE_AFTER_MICROS,
+    Account, AccountStatus, Bar, Challenge, ChallengePhase, ConversionLeg, ConversionRate, Deal,
+    IdempotencyRecord, LedgerAccount, LedgerTransaction, Order, OrderState, OrderType,
+    OverrideConfig, Position, Posting, PriceRounding, QuoteState, RuleCode, Side, State,
+    SymbolSpec, TimeInForce, BAR_INTERVAL_MICROS, FX_STALE_AFTER_MICROS, MONEY_SCALE,
+    STALE_AFTER_MICROS,
 };
 
 /// Result of applying one command.
@@ -154,27 +157,260 @@ fn mark_price(side_qty: Qty, quote: &QuoteState) -> Price {
     }
 }
 
-fn refresh_position(position: &mut Position, spec: &SymbolSpec, quote: &QuoteState, leverage: u32) {
+fn refresh_position(
+    position: &mut Position,
+    spec: &SymbolSpec,
+    quote: &QuoteState,
+    leverage: u32,
+    profit_rate: Option<Price>,
+    margin_rate: Option<Price>,
+) -> Result<(), ErrorCode> {
     let mark = mark_price(position.qty, quote);
     position.last_price = mark;
-    if let Ok(pnl) = unrealized_pnl(
+    let pnl_base = unrealized_pnl(
         position.entry_price,
         mark,
         position.qty,
         spec.contract_size,
         MONEY_SCALE,
-    ) {
-        position.unrealized_pnl = pnl;
+    )
+    .map_err(|_| ErrorCode::Internal)?;
+    let pnl = match profit_rate {
+        Some(rate) => {
+            convert_money(pnl_base, rate, MONEY_SCALE).map_err(|_| ErrorCode::Internal)?
+        }
+        None => pnl_base,
+    };
+    let margin_base = FixedLeverage
+        .required_margin(
+            mark,
+            position.qty,
+            spec.contract_size,
+            leverage,
+            MONEY_SCALE,
+        )
+        .map_err(|_| ErrorCode::Internal)?;
+    let margin = match margin_rate {
+        Some(rate) => {
+            convert_money(margin_base, rate, MONEY_SCALE).map_err(|_| ErrorCode::Internal)?
+        }
+        None => margin_base,
+    };
+    position.unrealized_pnl = pnl;
+    position.required_margin = margin;
+    Ok(())
+}
+
+fn conversion_key(base: &str, quote: &str) -> String {
+    format!(
+        "{}/{}",
+        base.to_ascii_uppercase(),
+        quote.to_ascii_uppercase()
+    )
+}
+
+/// Return `(rate, stale_age_ms)` or `None` for same-currency conversion.
+fn conversion_rate(
+    state: &State,
+    from: &str,
+    to: &str,
+    ts: Timestamp,
+) -> Result<(Option<Price>, Option<u64>), ErrorCode> {
+    if from.eq_ignore_ascii_case(to) {
+        return Ok((None, None));
     }
-    if let Ok(margin) = FixedLeverage.required_margin(
-        mark,
-        position.qty,
-        spec.contract_size,
-        leverage,
-        MONEY_SCALE,
-    ) {
-        position.required_margin = margin;
+    let key = conversion_key(from, to);
+    let Some(record) = state.conversion_rates.get(&key) else {
+        return Err(ErrorCode::NoRate);
+    };
+    let age = ts
+        .as_micros()
+        .saturating_sub(record.last_update_micros.as_micros());
+    let stale = (age > FX_STALE_AFTER_MICROS).then_some(age / 1_000);
+    Ok((Some(record.rate), stale))
+}
+
+fn converted_margin(
+    state: &State,
+    spec: &SymbolSpec,
+    price: Price,
+    qty: Qty,
+    leverage: u32,
+    account_currency: &str,
+    ts: Timestamp,
+) -> Result<Money, ErrorCode> {
+    let base = FixedLeverage
+        .required_margin(price, qty, spec.contract_size, leverage, MONEY_SCALE)
+        .map_err(|_| ErrorCode::Internal)?;
+    let (rate, _) = conversion_rate(state, &spec.margin_currency, account_currency, ts)?;
+    match rate {
+        Some(rate) => convert_money(base, rate, MONEY_SCALE).map_err(|_| ErrorCode::Internal),
+        None => Ok(base),
     }
+}
+
+fn effective_spread_markup_bps(state: &State, account_id: AccountId, spec: &SymbolSpec) -> u32 {
+    if state.account_overrides.is_empty()
+        && state.groups.is_empty()
+        && state.broker_overrides.spread_markup_bps.is_none()
+    {
+        return spec.spread_markup_bps;
+    }
+    if let Some(value) = state
+        .account_overrides
+        .get(&account_id)
+        .and_then(|cfg| cfg.spread_markup_bps)
+    {
+        return value;
+    }
+    if let Some(group_id) = state.accounts.get(&account_id).map(|acc| acc.group_id) {
+        if let Some(value) = state
+            .groups
+            .get(&group_id)
+            .and_then(|cfg| cfg.spread_markup_bps)
+        {
+            return value;
+        }
+    }
+    state
+        .broker_overrides
+        .spread_markup_bps
+        .unwrap_or(spec.spread_markup_bps)
+}
+
+fn effective_price_rounding(
+    state: &State,
+    account_id: AccountId,
+    spec: &SymbolSpec,
+) -> PriceRounding {
+    if state.account_overrides.is_empty()
+        && state.groups.is_empty()
+        && state.broker_overrides.price_rounding.is_none()
+    {
+        return spec.price_rounding;
+    }
+    if let Some(value) = state
+        .account_overrides
+        .get(&account_id)
+        .and_then(|cfg| cfg.price_rounding)
+    {
+        return value;
+    }
+    if let Some(group_id) = state.accounts.get(&account_id).map(|acc| acc.group_id) {
+        if let Some(value) = state
+            .groups
+            .get(&group_id)
+            .and_then(|cfg| cfg.price_rounding)
+        {
+            return value;
+        }
+    }
+    state
+        .broker_overrides
+        .price_rounding
+        .unwrap_or(spec.price_rounding)
+}
+
+fn execution_price(
+    state: &State,
+    account_id: AccountId,
+    spec: &SymbolSpec,
+    quote: &QuoteState,
+    side: Side,
+) -> Price {
+    let raw = side_quote_price(side, quote);
+    let markup_bps = effective_spread_markup_bps(state, account_id, spec);
+    if markup_bps == 0 {
+        return raw;
+    }
+    let mode = effective_price_rounding(state, account_id, spec);
+    let delta = round_div(
+        i128::from(raw.minor()) * i128::from(markup_bps),
+        10_000,
+        mode,
+    );
+    let adjusted = if side == Side::Buy {
+        i128::from(raw.minor()) + delta
+    } else {
+        i128::from(raw.minor()) - delta
+    };
+    let tick = i128::from(spec.tick_size.minor().max(1));
+    let minor = if adjusted < tick { tick } else { adjusted };
+    i64::try_from(minor)
+        .ok()
+        .and_then(|m| Price::try_new(m, raw.scale()).ok())
+        .unwrap_or(raw)
+}
+
+fn effective_calendar<'a>(
+    state: &'a State,
+    account_id: AccountId,
+    spec: &'a SymbolSpec,
+) -> &'a TradingCalendar {
+    if state.account_overrides.is_empty()
+        && state.groups.is_empty()
+        && state.broker_overrides.calendar.is_none()
+    {
+        return &spec.calendar;
+    }
+    if let Some(calendar) = state
+        .account_overrides
+        .get(&account_id)
+        .and_then(|cfg| cfg.calendar.as_ref())
+    {
+        return calendar;
+    }
+    if let Some(group_id) = state.accounts.get(&account_id).map(|acc| acc.group_id) {
+        if let Some(calendar) = state
+            .groups
+            .get(&group_id)
+            .and_then(|cfg| cfg.calendar.as_ref())
+        {
+            return calendar;
+        }
+    }
+    if let Some(calendar) = state.broker_overrides.calendar.as_ref() {
+        return calendar;
+    }
+    &spec.calendar
+}
+
+fn effective_gtc_max_age_days(
+    state: &State,
+    account_id: AccountId,
+    spec: &SymbolSpec,
+) -> Option<u32> {
+    if let Some(days) = state
+        .account_overrides
+        .get(&account_id)
+        .and_then(|cfg| cfg.gtc_max_age_days)
+    {
+        return Some(days);
+    }
+    if let Some(group_id) = state.accounts.get(&account_id).map(|acc| acc.group_id) {
+        if let Some(days) = state
+            .groups
+            .get(&group_id)
+            .and_then(|cfg| cfg.gtc_max_age_days)
+        {
+            return Some(days);
+        }
+    }
+    if let Some(days) = state.broker_overrides.gtc_max_age_days {
+        return Some(days);
+    }
+    effective_calendar(state, account_id, spec).gtc_max_age_days
+}
+
+fn position_conversion_rates(
+    state: &State,
+    spec: &SymbolSpec,
+    account_currency: &str,
+    ts: Timestamp,
+) -> Result<(Option<Price>, Option<Price>), ErrorCode> {
+    let (profit_rate, _) = conversion_rate(state, &spec.profit_currency, account_currency, ts)?;
+    let (margin_rate, _) = conversion_rate(state, &spec.margin_currency, account_currency, ts)?;
+    Ok((profit_rate, margin_rate))
 }
 
 fn post_ledger(
@@ -303,20 +539,41 @@ fn apply_deposit(
             vec![event],
         );
     };
-    let invalid = !amount.is_positive()
-        || amount.scale() != MONEY_SCALE
-        || account.currency != *currency
-        || account.status != AccountStatus::Active;
-    if invalid {
-        let code = if account.currency != *currency || !amount.is_positive() {
-            ErrorCode::InvalidArgument
-        } else {
-            ErrorCode::AccountInactive
-        };
-        let event = reject_event(state, term, ts, envelope, code);
-        return (CommandResponse::rejected(code), vec![event]);
+    if account.status != AccountStatus::Active {
+        let event = reject_event(state, term, ts, envelope, ErrorCode::AccountInactive);
+        return (
+            CommandResponse::rejected(ErrorCode::AccountInactive),
+            vec![event],
+        );
     }
-    let new_balance = match account.balance.checked_add(*amount) {
+    if !amount.is_positive() || amount.scale() != MONEY_SCALE {
+        let event = reject_event(state, term, ts, envelope, ErrorCode::InvalidArgument);
+        return (
+            CommandResponse::rejected(ErrorCode::InvalidArgument),
+            vec![event],
+        );
+    }
+    let (rate_opt, stale) = match conversion_rate(state, currency, &account.currency, ts) {
+        Ok(value) => value,
+        Err(code) => {
+            let event = reject_event(state, term, ts, envelope, code);
+            return (CommandResponse::rejected(code), vec![event]);
+        }
+    };
+    let credited = match rate_opt {
+        Some(rate) => match convert_money(*amount, rate, MONEY_SCALE) {
+            Ok(value) => value,
+            Err(_) => {
+                let event = reject_event(state, term, ts, envelope, ErrorCode::InvalidArgument);
+                return (
+                    CommandResponse::rejected(ErrorCode::InvalidArgument),
+                    vec![event],
+                );
+            }
+        },
+        None => *amount,
+    };
+    let new_balance = match account.balance.checked_add(credited) {
         Ok(v) => v,
         Err(_) => {
             let event = reject_event(state, term, ts, envelope, ErrorCode::InvalidArgument);
@@ -326,20 +583,17 @@ fn apply_deposit(
             );
         }
     };
-    let neg_amount = match amount.checked_neg() {
-        Ok(v) => v,
-        Err(_) => {
-            let event = reject_event(state, term, ts, envelope, ErrorCode::InvalidArgument);
-            return (
-                CommandResponse::rejected(ErrorCode::InvalidArgument),
-                vec![event],
-            );
-        }
+    let Ok(neg_amount) = credited.checked_neg() else {
+        let event = reject_event(state, term, ts, envelope, ErrorCode::InvalidArgument);
+        return (
+            CommandResponse::rejected(ErrorCode::InvalidArgument),
+            vec![event],
+        );
     };
     let postings = vec![
         Posting {
             account: LedgerAccount::ClientCash,
-            amount: *amount,
+            amount: credited,
         },
         Posting {
             account: LedgerAccount::External,
@@ -353,6 +607,20 @@ fn apply_deposit(
             vec![event],
         );
     };
+    if let Some(rate) = rate_opt {
+        state.fx_conversions.insert(
+            txn_id.as_bytes(),
+            ConversionLeg {
+                txn_id,
+                account_id,
+                from_currency: currency.clone(),
+                to_currency: account.currency.clone(),
+                from_amount: *amount,
+                to_amount: credited,
+                rate,
+            },
+        );
+    }
     if let Some(acc) = state.accounts.get_mut(&account_id) {
         acc.balance = new_balance;
     }
@@ -365,12 +633,42 @@ fn apply_deposit(
         EventPayload::Deposited {
             txn_id,
             account_id,
-            currency: currency.clone(),
-            amount: *amount,
+            currency: account.currency.clone(),
+            amount: credited,
             balance_after: new_balance,
             reference: reference.clone(),
         },
     );
+    let mut events = vec![event];
+    if let (Some(rate), Some(age_ms)) = (rate_opt, stale) {
+        let leg = emit(
+            state,
+            term,
+            ts,
+            &envelope.command_id,
+            EventPayload::ConversionApplied {
+                txn_id,
+                account_id,
+                from_currency: currency.clone(),
+                to_currency: account.currency.clone(),
+                from_amount: *amount,
+                to_amount: credited,
+                rate,
+            },
+        );
+        events.push(leg);
+        events.push(emit(
+            state,
+            term,
+            ts,
+            &envelope.command_id,
+            EventPayload::ConversionRateStale {
+                base_currency: currency.clone(),
+                quote_currency: account.currency.clone(),
+                age_ms,
+            },
+        ));
+    }
     let mut response = CommandResponse::accepted();
     response.account_id = Some(account_id);
     response.balance = Some(new_balance);
@@ -379,7 +677,7 @@ fn apply_deposit(
         .accounts
         .get(&account_id)
         .and_then(|a| a.margin_level_bps);
-    (response, vec![event])
+    (response, events)
 }
 
 fn apply_withdraw(
@@ -410,7 +708,7 @@ fn apply_withdraw(
             vec![event],
         );
     };
-    if !amount.is_positive() || amount.scale() != MONEY_SCALE || account.currency != *currency {
+    if !amount.is_positive() || amount.scale() != MONEY_SCALE {
         let event = reject_event(state, term, ts, envelope, ErrorCode::InvalidArgument);
         return (
             CommandResponse::rejected(ErrorCode::InvalidArgument),
@@ -424,11 +722,31 @@ fn apply_withdraw(
             vec![event],
         );
     }
-    if account.balance < *amount || account.free_margin < *amount {
+    let (rate_opt, stale) = match conversion_rate(state, currency, &account.currency, ts) {
+        Ok(value) => value,
+        Err(code) => {
+            let event = reject_event(state, term, ts, envelope, code);
+            return (CommandResponse::rejected(code), vec![event]);
+        }
+    };
+    let debited = match rate_opt {
+        Some(rate) => match convert_money(*amount, rate, MONEY_SCALE) {
+            Ok(value) => value,
+            Err(_) => {
+                let event = reject_event(state, term, ts, envelope, ErrorCode::InvalidArgument);
+                return (
+                    CommandResponse::rejected(ErrorCode::InvalidArgument),
+                    vec![event],
+                );
+            }
+        },
+        None => *amount,
+    };
+    if account.balance < debited || account.free_margin < debited {
         let event = reject_event(state, term, ts, envelope, ErrorCode::NoMoney);
         return (CommandResponse::rejected(ErrorCode::NoMoney), vec![event]);
     }
-    let new_balance = match account.balance.checked_sub(*amount) {
+    let new_balance = match account.balance.checked_sub(debited) {
         Ok(v) => v,
         Err(_) => {
             let event = reject_event(state, term, ts, envelope, ErrorCode::InvalidArgument);
@@ -438,20 +756,17 @@ fn apply_withdraw(
             );
         }
     };
-    let neg_amount = match amount.checked_neg() {
-        Ok(v) => v,
-        Err(_) => {
-            let event = reject_event(state, term, ts, envelope, ErrorCode::InvalidArgument);
-            return (
-                CommandResponse::rejected(ErrorCode::InvalidArgument),
-                vec![event],
-            );
-        }
+    let Ok(neg_amount) = debited.checked_neg() else {
+        let event = reject_event(state, term, ts, envelope, ErrorCode::InvalidArgument);
+        return (
+            CommandResponse::rejected(ErrorCode::InvalidArgument),
+            vec![event],
+        );
     };
     let postings = vec![
         Posting {
             account: LedgerAccount::External,
-            amount: *amount,
+            amount: debited,
         },
         Posting {
             account: LedgerAccount::ClientCash,
@@ -465,6 +780,20 @@ fn apply_withdraw(
             vec![event],
         );
     };
+    if let Some(rate) = rate_opt {
+        state.fx_conversions.insert(
+            txn_id.as_bytes(),
+            ConversionLeg {
+                txn_id,
+                account_id,
+                from_currency: currency.clone(),
+                to_currency: account.currency.clone(),
+                from_amount: *amount,
+                to_amount: debited,
+                rate,
+            },
+        );
+    }
     if let Some(acc) = state.accounts.get_mut(&account_id) {
         acc.balance = new_balance;
     }
@@ -477,17 +806,46 @@ fn apply_withdraw(
         EventPayload::Withdrawn {
             txn_id,
             account_id,
-            currency: currency.clone(),
-            amount: *amount,
+            currency: account.currency.clone(),
+            amount: debited,
             balance_after: new_balance,
             reference: reference.clone(),
         },
     );
+    let mut events = vec![event];
+    if let (Some(rate), Some(age_ms)) = (rate_opt, stale) {
+        events.push(emit(
+            state,
+            term,
+            ts,
+            &envelope.command_id,
+            EventPayload::ConversionApplied {
+                txn_id,
+                account_id,
+                from_currency: currency.clone(),
+                to_currency: account.currency.clone(),
+                from_amount: *amount,
+                to_amount: debited,
+                rate,
+            },
+        ));
+        events.push(emit(
+            state,
+            term,
+            ts,
+            &envelope.command_id,
+            EventPayload::ConversionRateStale {
+                base_currency: currency.clone(),
+                quote_currency: account.currency.clone(),
+                age_ms,
+            },
+        ));
+    }
     let mut response = CommandResponse::accepted();
     response.account_id = Some(account_id);
     response.balance = Some(new_balance);
     response.equity = state.accounts.get(&account_id).map(|a| a.equity);
-    (response, vec![event])
+    (response, events)
 }
 
 fn apply_adjust(
@@ -618,7 +976,20 @@ fn apply_set_leverage(
             state.symbols.get(&symbol_id).cloned(),
             state.quotes.get(&symbol_id).cloned(),
         ) {
-            refresh_position(&mut pos, &spec, &quote, *leverage);
+            let Ok((profit_rate, margin_rate)) =
+                position_conversion_rates(state, &spec, &account.currency, ts)
+            else {
+                let code = ErrorCode::NoRate;
+                let event = reject_event(state, term, ts, envelope, code);
+                return (CommandResponse::rejected(code), vec![event]);
+            };
+            if refresh_position(&mut pos, &spec, &quote, *leverage, profit_rate, margin_rate)
+                .is_err()
+            {
+                let code = ErrorCode::Internal;
+                let event = reject_event(state, term, ts, envelope, code);
+                return (CommandResponse::rejected(code), vec![event]);
+            }
         }
         refreshed.push((symbol_id, pos));
     }
@@ -676,6 +1047,16 @@ fn execute_fill(
         };
         (spec, quote, account)
     };
+    let (profit_rate, profit_stale) =
+        conversion_rate(state, &spec.profit_currency, &account.currency, ts)?;
+    let (margin_rate, margin_stale) =
+        conversion_rate(state, &spec.margin_currency, &account.currency, ts)?;
+    let convert_realized = |value: Money| -> Result<Money, ErrorCode> {
+        match profit_rate {
+            Some(rate) => convert_money(value, rate, MONEY_SCALE).map_err(|_| ErrorCode::Internal),
+            None => Ok(value),
+        }
+    };
     let signed_fill =
         checked_qty_minor(qty, side.sign()).map_err(|_| ErrorCode::InvalidArgument)?;
     let fill_abs = qty
@@ -706,7 +1087,14 @@ fn execute_fill(
                 let mut next = pos.clone();
                 next.qty = new_qty;
                 next.entry_price = new_entry;
-                refresh_position(&mut next, &spec, &quote, account.leverage);
+                refresh_position(
+                    &mut next,
+                    &spec,
+                    &quote,
+                    account.leverage,
+                    profit_rate,
+                    margin_rate,
+                )?;
                 let event = EventPayload::PositionIncreased {
                     account_id,
                     symbol_id,
@@ -724,7 +1112,7 @@ fn execute_fill(
                 };
                 let closed_qty = Qty::try_new(close_signed_minor, pos.qty.scale())
                     .map_err(|_| ErrorCode::InvalidArgument)?;
-                realized = unrealized_pnl(
+                let realized_base = unrealized_pnl(
                     pos.entry_price,
                     fill_price,
                     closed_qty,
@@ -732,6 +1120,7 @@ fn execute_fill(
                     MONEY_SCALE,
                 )
                 .map_err(|_| ErrorCode::InvalidArgument)?;
+                realized = convert_realized(realized_base)?;
                 let remaining = old_qty_minor
                     .checked_add(signed_fill.minor())
                     .ok_or(ErrorCode::InvalidArgument)?;
@@ -750,7 +1139,14 @@ fn execute_fill(
                     let mut next = pos.clone();
                     next.qty = Qty::try_new(remaining, pos.qty.scale())
                         .map_err(|_| ErrorCode::InvalidArgument)?;
-                    refresh_position(&mut next, &spec, &quote, account.leverage);
+                    refresh_position(
+                        &mut next,
+                        &spec,
+                        &quote,
+                        account.leverage,
+                        profit_rate,
+                        margin_rate,
+                    )?;
                     let event = EventPayload::PositionReduced {
                         account_id,
                         symbol_id,
@@ -772,7 +1168,14 @@ fn execute_fill(
                         unrealized_pnl: zero_money(),
                         required_margin: zero_money(),
                     };
-                    refresh_position(&mut next, &spec, &quote, account.leverage);
+                    refresh_position(
+                        &mut next,
+                        &spec,
+                        &quote,
+                        account.leverage,
+                        profit_rate,
+                        margin_rate,
+                    )?;
                     let event = EventPayload::PositionFlipped {
                         account_id,
                         symbol_id,
@@ -795,7 +1198,14 @@ fn execute_fill(
                 unrealized_pnl: zero_money(),
                 required_margin: zero_money(),
             };
-            refresh_position(&mut next, &spec, &quote, account.leverage);
+            refresh_position(
+                &mut next,
+                &spec,
+                &quote,
+                account.leverage,
+                profit_rate,
+                margin_rate,
+            )?;
             let event = EventPayload::PositionOpened {
                 account_id,
                 symbol_id,
@@ -890,6 +1300,37 @@ fn execute_fill(
     };
     state.deals.insert(deal_id, deal.clone());
 
+    if let Some(age_ms) = profit_stale {
+        events.push(emit(
+            state,
+            term,
+            ts,
+            command_id,
+            EventPayload::ConversionRateStale {
+                base_currency: spec.profit_currency.clone(),
+                quote_currency: account.currency.clone(),
+                age_ms,
+            },
+        ));
+    }
+    if let Some(age_ms) = margin_stale {
+        if !spec
+            .margin_currency
+            .eq_ignore_ascii_case(&spec.profit_currency)
+        {
+            events.push(emit(
+                state,
+                term,
+                ts,
+                command_id,
+                EventPayload::ConversionRateStale {
+                    base_currency: spec.margin_currency.clone(),
+                    quote_currency: account.currency.clone(),
+                    age_ms,
+                },
+            ));
+        }
+    }
     let fill_event = emit(
         state,
         term,
@@ -956,6 +1397,7 @@ fn apply_place_order(
     let account_status = account.status;
     let account_leverage = account.leverage;
     let account_free_margin = account.free_margin;
+    let account_currency = account.currency.clone();
     if *order_type != OrderType::Market {
         return reject(state, ErrorCode::UnsupportedOrderType);
     }
@@ -968,11 +1410,19 @@ fn apply_place_order(
     let Some(spec) = state.symbols.get(symbol_id).cloned() else {
         return reject(state, ErrorCode::SymbolUnknown);
     };
-    if !spec.calendar.is_open(ts) {
+    if !effective_calendar(state, account_id, &spec).is_open(ts) {
         return reject(state, ErrorCode::MarketClosed);
     }
     if spec.frozen {
         return reject(state, ErrorCode::SymbolFrozen);
+    }
+    if state
+        .market_states
+        .get(symbol_id)
+        .map(|m| m.quarantined)
+        .unwrap_or(false)
+    {
+        return reject(state, ErrorCode::SymbolStale);
     }
     let Some(quote) = state.quotes.get(symbol_id).cloned() else {
         return reject(state, ErrorCode::SymbolStale);
@@ -994,22 +1444,21 @@ fn apply_place_order(
     if qty.scale() != spec.qty_scale || !is_on_step(*qty, spec.qty_step) {
         return reject(state, ErrorCode::VolumeStep);
     }
-    let fill_price = if *side == Side::Buy {
-        quote.ask
-    } else {
-        quote.bid
-    };
+    let fill_price = execution_price(state, account_id, &spec, &quote, *side);
     if let Err(code) = validate_protective_prices(&spec, *side, *sl, *tp, fill_price, &quote) {
         return reject(state, code);
     }
-    let Ok(margin) = FixedLeverage.required_margin(
+    let margin = match converted_margin(
+        state,
+        &spec,
         fill_price,
         *qty,
-        spec.contract_size,
         account_leverage,
-        MONEY_SCALE,
-    ) else {
-        return reject(state, ErrorCode::Internal);
+        &account_currency,
+        ts,
+    ) {
+        Ok(margin) => margin,
+        Err(code) => return reject(state, code),
     };
     if margin > account_free_margin {
         return reject(state, ErrorCode::NoMoney);
@@ -1253,7 +1702,9 @@ fn check_freeze_level(state: &State, order: &Order, quote: &QuoteState) -> Resul
 }
 
 fn resolve_expiry(
+    state: &State,
     spec: &SymbolSpec,
+    account_id: AccountId,
     time_in_force: TimeInForce,
     expires_at_micros: Option<u64>,
     ts: Timestamp,
@@ -1263,7 +1714,7 @@ fn resolve_expiry(
             if expires_at_micros.is_some() {
                 return Err(ErrorCode::InvalidArgument);
             }
-            match spec.calendar.gtc_max_age_days {
+            match effective_gtc_max_age_days(state, account_id, spec) {
                 Some(days) => {
                     let micros = u64::from(days)
                         .checked_mul(86_400_000_000)
@@ -1280,8 +1731,7 @@ fn resolve_expiry(
             if expires_at_micros.is_some() {
                 return Err(ErrorCode::InvalidArgument);
             }
-            let close = spec
-                .calendar
+            let close = effective_calendar(state, account_id, spec)
                 .next_close(ts)
                 .ok_or(ErrorCode::MarketClosed)?;
             Ok(Some(close))
@@ -2012,6 +2462,7 @@ fn evaluate_pending_order(
     ts: Timestamp,
     term: u64,
     causation_id: &str,
+    check_calendar: bool,
     events: &mut Vec<EventEnvelope>,
 ) -> PendingEval {
     let Some(order) = state.orders.get(&order_id).cloned() else {
@@ -2026,10 +2477,13 @@ fn evaluate_pending_order(
     let Some(quote) = state.quotes.get(&order.symbol_id).cloned() else {
         return PendingEval::Pending;
     };
-    let side_price = side_quote_price(order.side, &quote);
+    if check_calendar && !effective_calendar(state, order.account_id, &spec).is_open(ts) {
+        return PendingEval::Pending;
+    }
     let mut fillable = false;
     let mut requested_price: Option<Price> = None;
     let mut slippage: Option<Price> = None;
+    let mut side_price: Option<Price> = None;
     match order.order_type {
         OrderType::Market => {
             fillable = true;
@@ -2045,7 +2499,9 @@ fn evaluate_pending_order(
                     mark_order_triggered(state, order_id, ts);
                     fillable = true;
                     requested_price = Some(stop);
-                    slippage = Some(adverse_slippage(order.side, stop, side_price));
+                    let price = execution_price(state, order.account_id, &spec, &quote, order.side);
+                    side_price = Some(price);
+                    slippage = Some(adverse_slippage(order.side, stop, price));
                 }
             }
         }
@@ -2061,7 +2517,10 @@ fn evaluate_pending_order(
                         if limit_fillable(order.side, &quote, limit) {
                             fillable = true;
                             requested_price = Some(stop);
-                            slippage = Some(adverse_slippage(order.side, stop, side_price));
+                            let price =
+                                execution_price(state, order.account_id, &spec, &quote, order.side);
+                            side_price = Some(price);
+                            slippage = Some(adverse_slippage(order.side, stop, price));
                         }
                     }
                 }
@@ -2071,6 +2530,8 @@ fn evaluate_pending_order(
     if !fillable {
         return PendingEval::Pending;
     }
+    let side_price = side_price
+        .unwrap_or_else(|| execution_price(state, order.account_id, &spec, &quote, order.side));
     let fill_qty = if order.parent_order_id.is_some() {
         let Some(position) = state
             .accounts
@@ -2142,23 +2603,20 @@ fn evaluate_pending_order(
         return PendingEval::Rejected(ErrorCode::AccountInactive);
     }
     if order.parent_order_id.is_none() {
-        let Ok(required) = FixedLeverage.required_margin(
+        let required = match converted_margin(
+            state,
+            &spec,
             side_price,
             order.qty,
-            spec.contract_size,
             account.leverage,
-            MONEY_SCALE,
-        ) else {
-            reject_pending_order(
-                state,
-                &order,
-                ErrorCode::Internal,
-                ts,
-                term,
-                causation_id,
-                events,
-            );
-            return PendingEval::Rejected(ErrorCode::Internal);
+            &account.currency,
+            ts,
+        ) {
+            Ok(required) => required,
+            Err(code) => {
+                reject_pending_order(state, &order, code, ts, term, causation_id, events);
+                return PendingEval::Rejected(code);
+            }
         };
         if required > account.free_margin {
             reject_pending_order(
@@ -2285,16 +2743,23 @@ fn close_position_internal(
         .get(&symbol_id)
         .cloned()
         .ok_or(ErrorCode::SymbolStale)?;
+    let Some(spec) = state.symbols.get(&symbol_id).cloned() else {
+        return Err(ErrorCode::SymbolUnknown);
+    };
+    if state
+        .market_states
+        .get(&symbol_id)
+        .map(|m| m.quarantined)
+        .unwrap_or(false)
+    {
+        return Err(ErrorCode::SymbolStale);
+    }
     let close_side = if pos.qty.is_negative() {
         Side::Buy
     } else {
         Side::Sell
     };
-    let fill_price = if close_side == Side::Buy {
-        quote.ask
-    } else {
-        quote.bid
-    };
+    let fill_price = execution_price(state, account_id, &spec, &quote, close_side);
     let order_id = OrderId::new(state.next_order_id);
     state.next_order_id = state.next_order_id.saturating_add(1);
     let client_order_id = format!("close-{order_id}");
@@ -2659,6 +3124,408 @@ fn apply_freeze_symbol(
     (CommandResponse::accepted(), vec![event])
 }
 
+fn validate_symbol_spec(spec: &SymbolSpec) -> Result<(), ErrorCode> {
+    let valid = !spec.symbol.trim().is_empty()
+        && !spec.display_name.trim().is_empty()
+        && spec.price_scale <= 8
+        && spec.qty_scale <= 8
+        && spec.tick_size.is_positive()
+        && spec.tick_size.scale() == spec.price_scale
+        && spec.contract_size > 0
+        && spec.min_qty.minor() > 0
+        && spec.min_qty <= spec.max_qty
+        && spec.qty_step.minor() > 0
+        && spec.min_qty.scale() == spec.qty_scale
+        && spec.max_qty.scale() == spec.qty_scale
+        && spec.qty_step.scale() == spec.qty_scale
+        && spec.min_qty.minor() % spec.qty_step.minor() == 0
+        && spec.max_qty.minor() % spec.qty_step.minor() == 0
+        && spec.profit_currency.len() == 3
+        && spec.margin_currency.len() == 3
+        && spec.spread_markup_bps <= 10_000
+        && spec.calendar.validate().is_ok();
+    if valid {
+        Ok(())
+    } else {
+        Err(ErrorCode::InvalidArgument)
+    }
+}
+
+fn validate_override_config(config: &OverrideConfig) -> Result<(), ErrorCode> {
+    if let Some(bps) = config.spread_markup_bps {
+        if bps > 10_000 {
+            return Err(ErrorCode::InvalidArgument);
+        }
+    }
+    if let Some(calendar) = &config.calendar {
+        if calendar.validate().is_err() {
+            return Err(ErrorCode::InvalidArgument);
+        }
+    }
+    Ok(())
+}
+
+fn apply_record_conversion_rate(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let Command::RecordConversionRate {
+        base_currency,
+        quote_currency,
+        rate,
+        rate_seq,
+        source_ts_micros,
+        accepted,
+    } = &envelope.payload
+    else {
+        return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
+    };
+    let valid = *accepted
+        && rate.is_positive()
+        && !base_currency.trim().is_empty()
+        && !quote_currency.trim().is_empty()
+        && !base_currency.eq_ignore_ascii_case(quote_currency);
+    if valid {
+        let key = conversion_key(base_currency, quote_currency);
+        state.conversion_rates.insert(
+            key,
+            ConversionRate {
+                base_currency: base_currency.clone(),
+                quote_currency: quote_currency.clone(),
+                rate: *rate,
+                rate_seq: *rate_seq,
+                source_ts_micros: Timestamp::from_micros(*source_ts_micros),
+                last_update_micros: ts,
+            },
+        );
+    }
+    let event = emit(
+        state,
+        term,
+        ts,
+        &envelope.command_id,
+        EventPayload::ConversionRateRecorded {
+            base_currency: base_currency.clone(),
+            quote_currency: quote_currency.clone(),
+            rate: *rate,
+            rate_seq: *rate_seq,
+            source_ts_micros: Timestamp::from_micros(*source_ts_micros),
+            accepted: valid,
+        },
+    );
+    (CommandResponse::accepted(), vec![event])
+}
+
+fn apply_configure_symbol(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let Command::ConfigureSymbol { spec, reason } = &envelope.payload else {
+        return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
+    };
+    if let Err(code) = validate_symbol_spec(spec) {
+        let event = reject_event(state, term, ts, envelope, code);
+        return (CommandResponse::rejected(code), vec![event]);
+    }
+    let mut next = spec.clone();
+    next.version = state
+        .symbols
+        .get(&spec.symbol_id)
+        .map(|old| old.version.saturating_add(1))
+        .unwrap_or(1);
+    let symbol_id = next.symbol_id;
+    let symbol = next.symbol.clone();
+    let version = next.version;
+    state.symbols.insert(symbol_id, next);
+    let event = emit(
+        state,
+        term,
+        ts,
+        &envelope.command_id,
+        EventPayload::SymbolConfigured {
+            symbol_id,
+            symbol,
+            version,
+            reason: reason.clone(),
+        },
+    );
+    (CommandResponse::accepted(), vec![event])
+}
+
+fn apply_configure_group(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let Command::ConfigureGroup {
+        group_id,
+        config,
+        reason,
+    } = &envelope.payload
+    else {
+        return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
+    };
+    if let Err(code) = validate_override_config(config) {
+        let event = reject_event(state, term, ts, envelope, code);
+        return (CommandResponse::rejected(code), vec![event]);
+    }
+    state.groups.insert(*group_id, config.clone());
+    let event = emit(
+        state,
+        term,
+        ts,
+        &envelope.command_id,
+        EventPayload::GroupConfigured {
+            group_id: *group_id,
+            reason: reason.clone(),
+        },
+    );
+    (CommandResponse::accepted(), vec![event])
+}
+
+fn apply_configure_broker(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let Command::ConfigureBroker { config, reason } = &envelope.payload else {
+        return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
+    };
+    if let Err(code) = validate_override_config(config) {
+        let event = reject_event(state, term, ts, envelope, code);
+        return (CommandResponse::rejected(code), vec![event]);
+    }
+    state.broker_overrides = config.clone();
+    let event = emit(
+        state,
+        term,
+        ts,
+        &envelope.command_id,
+        EventPayload::BrokerConfigured {
+            reason: reason.clone(),
+        },
+    );
+    (CommandResponse::accepted(), vec![event])
+}
+
+fn apply_configure_account_overrides(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let Command::ConfigureAccountOverrides {
+        account_id,
+        config,
+        reason,
+    } = &envelope.payload
+    else {
+        return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
+    };
+    if let Err(code) = validate_override_config(config) {
+        let event = reject_event(state, term, ts, envelope, code);
+        return (CommandResponse::rejected(code), vec![event]);
+    }
+    let Some(account) = state.accounts.get(account_id) else {
+        let event = reject_event(state, term, ts, envelope, ErrorCode::AccountNotFound);
+        return (
+            CommandResponse::rejected(ErrorCode::AccountNotFound),
+            vec![event],
+        );
+    };
+    if account.tenant_id != envelope.tenant_id {
+        let event = reject_event(state, term, ts, envelope, ErrorCode::TenantMismatch);
+        return (
+            CommandResponse::rejected(ErrorCode::TenantMismatch),
+            vec![event],
+        );
+    }
+    state.account_overrides.insert(*account_id, config.clone());
+    let event = emit(
+        state,
+        term,
+        ts,
+        &envelope.command_id,
+        EventPayload::AccountOverridesConfigured {
+            account_id: *account_id,
+            reason: reason.clone(),
+        },
+    );
+    (CommandResponse::accepted(), vec![event])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpikeDecision {
+    Accept { recovered: bool },
+    Held { quarantined_now: bool },
+}
+
+fn evaluate_spike_filter(
+    state: &mut State,
+    symbol_id: SymbolId,
+    spec: &SymbolSpec,
+    quote: &QuoteState,
+    ts: Timestamp,
+) -> SpikeDecision {
+    let filter = spec.spike_filter;
+    let previous = state.quotes.get(&symbol_id).cloned();
+    let market = state.market_states.entry(symbol_id).or_default();
+    if filter.max_jump_ticks == 0 || previous.is_none() {
+        market.held_quote = None;
+        market.held_confirmations = 0;
+        market.consecutive_rejects = 0;
+        let recovered = market.quarantined;
+        market.quarantined = false;
+        return SpikeDecision::Accept { recovered };
+    }
+    let prev = previous.expect("checked above");
+    let tick = spec.tick_size.minor();
+    let ticks_between = |a: Price, b: Price| -> u64 {
+        if tick <= 0 {
+            return 0;
+        }
+        let raw = (i128::from(a.minor()) - i128::from(b.minor())).unsigned_abs();
+        u64::try_from(raw / u128::from(tick.unsigned_abs())).unwrap_or(u64::MAX)
+    };
+    let jump = ticks_between(quote.bid, prev.bid).max(ticks_between(quote.ask, prev.ask));
+    let within_window = ts
+        .as_micros()
+        .saturating_sub(prev.last_update_micros.as_micros())
+        <= filter.jump_window_micros;
+    let big_jump = within_window && jump > u64::from(filter.max_jump_ticks);
+    if !big_jump {
+        market.held_quote = None;
+        market.held_confirmations = 0;
+        market.consecutive_rejects = 0;
+        let recovered = market.quarantined;
+        market.quarantined = false;
+        return SpikeDecision::Accept { recovered };
+    }
+    if filter.min_confirm == 0 {
+        market.held_quote = None;
+        market.held_confirmations = 0;
+        market.consecutive_rejects = 0;
+        let recovered = market.quarantined;
+        market.quarantined = false;
+        return SpikeDecision::Accept { recovered };
+    }
+    market.rejected_ticks = market.rejected_ticks.saturating_add(1);
+    market.consecutive_rejects = market.consecutive_rejects.saturating_add(1);
+    let confirms = market
+        .held_quote
+        .as_ref()
+        .map(|held| {
+            ticks_between(quote.bid, held.bid).max(ticks_between(quote.ask, held.ask))
+                <= u64::from(filter.max_jump_ticks)
+        })
+        .unwrap_or(false);
+    if confirms {
+        market.held_confirmations = market.held_confirmations.saturating_add(1);
+    } else {
+        market.held_confirmations = 1;
+    }
+    market.held_quote = Some(quote.clone());
+    if market.held_confirmations >= filter.min_confirm {
+        market.held_quote = None;
+        market.held_confirmations = 0;
+        market.consecutive_rejects = 0;
+        let recovered = market.quarantined;
+        market.quarantined = false;
+        return SpikeDecision::Accept { recovered };
+    }
+    let mut quarantined_now = false;
+    if filter.freeze_after > 0
+        && market.consecutive_rejects >= filter.freeze_after
+        && !market.quarantined
+    {
+        market.quarantined = true;
+        quarantined_now = true;
+    }
+    SpikeDecision::Held { quarantined_now }
+}
+
+fn update_bar(
+    state: &mut State,
+    symbol_id: SymbolId,
+    quote: &QuoteState,
+    ts: Timestamp,
+    term: u64,
+    command_id: &str,
+    events: &mut Vec<EventEnvelope>,
+) {
+    let bucket_start = ts.as_micros() / BAR_INTERVAL_MICROS * BAR_INTERVAL_MICROS;
+    let start = Timestamp::from_micros(bucket_start);
+    let price = quote.bid;
+    let mut closed: Option<Bar> = None;
+    {
+        let market = state.market_states.entry(symbol_id).or_default();
+        match &mut market.current_bar {
+            Some(bar) if bar.start_micros == start => {
+                if price.minor() > bar.high.minor() {
+                    bar.high = price;
+                }
+                if price.minor() < bar.low.minor() {
+                    bar.low = price;
+                }
+                bar.close = price;
+                bar.volume = bar.volume.saturating_add(1);
+            }
+            Some(bar) if bar.start_micros.as_micros() < bucket_start => {
+                closed = Some(bar.clone());
+                market.current_bar = Some(Bar {
+                    symbol_id,
+                    start_micros: start,
+                    open: price,
+                    high: price,
+                    low: price,
+                    close: price,
+                    volume: 1,
+                });
+            }
+            Some(_) => {}
+            None => {
+                market.current_bar = Some(Bar {
+                    symbol_id,
+                    start_micros: start,
+                    open: price,
+                    high: price,
+                    low: price,
+                    close: price,
+                    volume: 1,
+                });
+            }
+        }
+    }
+    if let Some(bar) = closed {
+        state
+            .bars
+            .entry(symbol_id)
+            .or_default()
+            .insert(bar.start_micros, bar.clone());
+        events.push(emit(
+            state,
+            term,
+            ts,
+            command_id,
+            EventPayload::BarClosed {
+                symbol_id,
+                start_micros: bar.start_micros,
+                open: bar.open,
+                high: bar.high,
+                low: bar.low,
+                close: bar.close,
+                volume: bar.volume,
+            },
+        ));
+    }
+}
+
 fn apply_record_quote(
     state: &mut State,
     envelope: &CommandEnvelope,
@@ -2689,7 +3556,7 @@ fn apply_record_quote(
         && bid.scale() == ask.scale()
         && bid <= ask;
     if !valid {
-        let event = emit(
+        let mut events = vec![emit(
             state,
             term,
             ts,
@@ -2702,8 +3569,19 @@ fn apply_record_quote(
                 source_ts_micros: Timestamp::from_micros(*source_ts_micros),
                 accepted: false,
             },
-        );
-        return (CommandResponse::accepted(), vec![event]);
+        )];
+        events.push(emit(
+            state,
+            term,
+            ts,
+            &envelope.command_id,
+            EventPayload::TickRejected {
+                symbol_id: *symbol_id,
+                quote_seq: *quote_seq,
+                reason: "invalid_quote".into(),
+            },
+        ));
+        return (CommandResponse::accepted(), events);
     }
     let quote = QuoteState {
         symbol_id: *symbol_id,
@@ -2713,6 +3591,47 @@ fn apply_record_quote(
         source_ts_micros: Timestamp::from_micros(*source_ts_micros),
         last_update_micros: ts,
     };
+    let spike = evaluate_spike_filter(state, *symbol_id, &spec, &quote, ts);
+    if let SpikeDecision::Held { quarantined_now } = spike {
+        let mut events = vec![emit(
+            state,
+            term,
+            ts,
+            &envelope.command_id,
+            EventPayload::QuoteRecorded {
+                symbol_id: *symbol_id,
+                quote_seq: *quote_seq,
+                bid: *bid,
+                ask: *ask,
+                source_ts_micros: Timestamp::from_micros(*source_ts_micros),
+                accepted: false,
+            },
+        )];
+        events.push(emit(
+            state,
+            term,
+            ts,
+            &envelope.command_id,
+            EventPayload::TickRejected {
+                symbol_id: *symbol_id,
+                quote_seq: *quote_seq,
+                reason: "spike_held".into(),
+            },
+        ));
+        if quarantined_now {
+            events.push(emit(
+                state,
+                term,
+                ts,
+                &envelope.command_id,
+                EventPayload::SymbolTradingHalted {
+                    symbol_id: *symbol_id,
+                    reason: "spike_quarantine".into(),
+                },
+            ));
+        }
+        return (CommandResponse::accepted(), events);
+    }
     state.quotes.insert(*symbol_id, quote.clone());
     let event = emit(
         state,
@@ -2729,10 +3648,39 @@ fn apply_record_quote(
         },
     );
     let mut events = vec![event];
+    if let SpikeDecision::Accept { recovered: true } = spike {
+        events.push(emit(
+            state,
+            term,
+            ts,
+            &envelope.command_id,
+            EventPayload::SymbolTradingResumed {
+                symbol_id: *symbol_id,
+            },
+        ));
+    }
+    update_bar(
+        state,
+        *symbol_id,
+        &quote,
+        ts,
+        term,
+        &envelope.command_id,
+        &mut events,
+    );
     let mut affected: BTreeSet<AccountId> = BTreeSet::new();
 
     // Trigger watcher: FIFO by OrderId on accepted quotes for open, unfrozen symbols.
-    if spec.calendar.is_open(ts) && !spec.frozen {
+    let quarantined = state
+        .market_states
+        .get(symbol_id)
+        .map(|market| market.quarantined)
+        .unwrap_or(false);
+    let calendar_overrides = !state.account_overrides.is_empty()
+        || state.groups.values().any(|group| group.calendar.is_some())
+        || state.broker_overrides.calendar.is_some();
+    let session_open = spec.calendar.is_open(ts);
+    if !spec.frozen && !quarantined && (session_open || calendar_overrides) {
         let order_ids: Vec<OrderId> = state
             .pending_by_symbol
             .get(symbol_id)
@@ -2748,6 +3696,7 @@ fn apply_record_quote(
                 ts,
                 term,
                 &envelope.command_id,
+                calendar_overrides,
                 &mut events,
             );
             if matches!(outcome, PendingEval::Filled | PendingEval::Rejected(_)) {
@@ -2761,14 +3710,26 @@ fn apply_record_quote(
     }
     // Step 6: revalue affected accounts, recompute, evaluate risk and challenges.
     for account_id in affected {
-        let leverage = state
+        let account_info = state
             .accounts
             .get(&account_id)
-            .map(|account| account.leverage)
-            .unwrap_or(1);
-        if let Some(account) = state.accounts.get_mut(&account_id) {
-            if let Some(position) = account.positions.get_mut(symbol_id) {
-                refresh_position(position, &spec, &quote, leverage);
+            .map(|account| (account.leverage, account.currency.clone()));
+        if let Some((leverage, currency)) = account_info {
+            if let Ok((profit_rate, margin_rate)) =
+                position_conversion_rates(state, &spec, &currency, ts)
+            {
+                if let Some(account) = state.accounts.get_mut(&account_id) {
+                    if let Some(position) = account.positions.get_mut(symbol_id) {
+                        let _ = refresh_position(
+                            position,
+                            &spec,
+                            &quote,
+                            leverage,
+                            profit_rate,
+                            margin_rate,
+                        );
+                    }
+                }
             }
         }
         state.recompute_account(account_id);
@@ -3141,6 +4102,7 @@ fn apply_place_order_v2(
     let account_status = account.status;
     let account_leverage = account.leverage;
     let account_free_margin = account.free_margin;
+    let account_currency = account.currency.clone();
     if account_status != AccountStatus::Active {
         return reject(state, ErrorCode::AccountInactive);
     }
@@ -3153,11 +4115,19 @@ fn apply_place_order_v2(
     if let Err(code) = validate_order_prices(*order_type, *limit_price, *stop_price, &spec) {
         return reject(state, code);
     }
-    if !spec.calendar.is_open(ts) {
+    if !effective_calendar(state, account_id, &spec).is_open(ts) {
         return reject(state, ErrorCode::MarketClosed);
     }
     if spec.frozen {
         return reject(state, ErrorCode::SymbolFrozen);
+    }
+    if state
+        .market_states
+        .get(symbol_id)
+        .map(|m| m.quarantined)
+        .unwrap_or(false)
+    {
+        return reject(state, ErrorCode::SymbolStale);
     }
     let Some(quote) = state.quotes.get(symbol_id).cloned() else {
         return reject(state, ErrorCode::SymbolStale);
@@ -3179,7 +4149,14 @@ fn apply_place_order_v2(
     if qty.scale() != spec.qty_scale || !is_on_step(*qty, spec.qty_step) {
         return reject(state, ErrorCode::VolumeStep);
     }
-    let expires = match resolve_expiry(&spec, *time_in_force, *expires_at_micros, ts) {
+    let expires = match resolve_expiry(
+        state,
+        &spec,
+        account_id,
+        *time_in_force,
+        *expires_at_micros,
+        ts,
+    ) {
         Ok(expires) => expires,
         Err(code) => return reject(state, code),
     };
@@ -3194,14 +4171,17 @@ fn apply_place_order_v2(
     if let Err(code) = validate_protective_prices(&spec, *side, *sl, *tp, reference, &quote) {
         return reject(state, code);
     }
-    let Ok(margin) = FixedLeverage.required_margin(
+    let margin = match converted_margin(
+        state,
+        &spec,
         reference,
         *qty,
-        spec.contract_size,
         account_leverage,
-        MONEY_SCALE,
-    ) else {
-        return reject(state, ErrorCode::Internal);
+        &account_currency,
+        ts,
+    ) {
+        Ok(margin) => margin,
+        Err(code) => return reject(state, code),
     };
     if margin > account_free_margin {
         return reject(state, ErrorCode::NoMoney);
@@ -3259,7 +4239,7 @@ fn apply_place_order_v2(
     let mut events = vec![accepted];
 
     if *order_type == OrderType::Market {
-        let fill_price = side_quote_price(*side, &quote);
+        let fill_price = execution_price(state, account_id, &spec, &quote, *side);
         match execute_fill(
             state,
             account_id,
@@ -3328,8 +4308,15 @@ fn apply_place_order_v2(
         }
     }
 
-    let outcome =
-        evaluate_pending_order(state, order_id, ts, term, &envelope.command_id, &mut events);
+    let outcome = evaluate_pending_order(
+        state,
+        order_id,
+        ts,
+        term,
+        &envelope.command_id,
+        true,
+        &mut events,
+    );
     if outcome == PendingEval::Pending {
         if let Some(stored) = state.orders.get(&order_id).cloned() {
             add_pending_index(state, &stored);
@@ -3602,7 +4589,7 @@ fn apply_modify_order_inner(
                 _ => return reject(state, ErrorCode::InvalidArgument),
             }
         } else {
-            match resolve_expiry(&spec, tif, expires_at_micros, ts) {
+            match resolve_expiry(state, &spec, order.account_id, tif, expires_at_micros, ts) {
                 Ok(expiry) => expiry,
                 Err(code) => return reject(state, code),
             }
@@ -3627,14 +4614,17 @@ fn apply_modify_order_inner(
     {
         return reject(state, code);
     }
-    let Ok(margin) = FixedLeverage.required_margin(
+    let margin = match converted_margin(
+        state,
+        &spec,
         reference,
         new_qty,
-        spec.contract_size,
         account.leverage,
-        MONEY_SCALE,
-    ) else {
-        return reject(state, ErrorCode::Internal);
+        &account.currency,
+        ts,
+    ) {
+        Ok(margin) => margin,
+        Err(code) => return reject(state, code),
     };
     if margin > account.free_margin {
         return reject(state, ErrorCode::NoMoney);
@@ -3666,8 +4656,15 @@ fn apply_modify_order_inner(
         },
     );
     let mut events = vec![modified_event];
-    let outcome =
-        evaluate_pending_order(state, order_id, ts, term, &envelope.command_id, &mut events);
+    let outcome = evaluate_pending_order(
+        state,
+        order_id,
+        ts,
+        term,
+        &envelope.command_id,
+        true,
+        &mut events,
+    );
     if outcome == PendingEval::Pending {
         if let Some(stored) = state.orders.get(&order_id).cloned() {
             add_pending_index(state, &stored);
@@ -3800,7 +4797,10 @@ pub fn apply_command(
             events: vec![event],
         };
     }
-    let mutating = !matches!(envelope.payload, Command::RecordQuote { .. });
+    let mutating = !matches!(
+        envelope.payload,
+        Command::RecordQuote { .. } | Command::RecordConversionRate { .. }
+    );
     let command_fingerprint = mutating.then(|| envelope.payload.fingerprint());
     if mutating {
         if envelope.idempotency_key.is_empty() || envelope.idempotency_key.len() > 128 {
@@ -3848,6 +4848,15 @@ pub fn apply_command(
         Command::StartChallenge { .. } => apply_start_challenge(state, envelope, ts, term),
         Command::ResetChallenge { .. } => apply_reset_challenge(state, envelope, ts, term),
         Command::RecordQuote { .. } => apply_record_quote(state, envelope, ts, term),
+        Command::RecordConversionRate { .. } => {
+            apply_record_conversion_rate(state, envelope, ts, term)
+        }
+        Command::ConfigureSymbol { .. } => apply_configure_symbol(state, envelope, ts, term),
+        Command::ConfigureGroup { .. } => apply_configure_group(state, envelope, ts, term),
+        Command::ConfigureBroker { .. } => apply_configure_broker(state, envelope, ts, term),
+        Command::ConfigureAccountOverrides { .. } => {
+            apply_configure_account_overrides(state, envelope, ts, term)
+        }
     };
     events.append(&mut command_events);
     cancel_pending_for_inactive_accounts(state, ts, term, &envelope.command_id, &mut events);
