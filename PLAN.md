@@ -97,10 +97,19 @@ Lives in `web/`; later surfaces in `docs/29`.
 
 ## Phase C — Extend the engine
 
-- **Bit 11 — Pending orders:** limit/stop/stop-limit, tick trigger watcher, gap handling, expiry.
-- **Bit 12 — SL/TP + partial close:** server-side protective orders, OCO, partial reduce.
+- **Bit 11 — Pending orders:** limit/stop/stop-limit, deterministic trigger watcher on accepted
+  quotes, FIFO, gap fills at first available quote, GTC/Day/GTD expiry sweep, modify/cancel,
+  trading calendar with DST/overrides, stops/freeze levels, web ticket/actions, HTTP PATCH/DELETE,
+  metrics, perf suite. Per-symbol/order expiry config; broker/group/account override layers
+  deferred to Bit 14/9.
+- **Bit 12 — SL/TP + partial close:** server-side protective SL/TP orders created after entry
+  fill, OCO sibling cancellation, reduce-only protection, partial close with protection quantity
+  sync, ModifyOrderV2 SL/TP update/clear, API/OpenAPI, web ticket/dialog/positions/orders, and
+  schema v3 snapshot upcast from v1/v2.
 - **Bit 13 — Multi-currency:** account currencies, fixed-point conversion, margin in account ccy.
-- **Bit 14 — Symbol registry + sessions:** full contract spec, trading calendar, spread markup, rounding.
+- **Bit 14 — Symbol registry + sessions:** full contract spec, trading calendar, spread markup, rounding,
+  and deferred broker/group/account calendar/expiry overrides (account has group_id; group config
+  model is not yet present).
 - **Bit 15 — Market data hardening:** spike filter, 1m OHLCV bars, bad-tick quarantine before risk.
 
 ---
@@ -148,7 +157,7 @@ A-Book/FIX routing (Epic 4) · multi-tenant (Epic 9) · copy/MAM (Epic 10) · pa
 
 ## Current position
 
-Bits 0 to 10 and the broker core prerequisites are implemented and verified: single-voter openraft
-runtime, challenge API and web summary, property-based invariants, stable `cargo-afl` fuzz smoke,
-and the broker-core perf harness with CI jobs. Next: **Bit 11 — Pending orders** (limit/stop/stop-limit,
-tick trigger watcher, gap handling, expiry).
+Bits 0 to 12 and the broker core prerequisites are implemented and verified: single-voter openraft
+runtime, challenge API and web summary, pending orders with calendar/DST expiry, protect SL/TP
+with OCO and partial close, property-based invariants, stable `cargo-afl` fuzz smoke, pending
+trigger perf suite, and the web trader pending/protection controls. Next: **Bit 13 — Multi-currency**.

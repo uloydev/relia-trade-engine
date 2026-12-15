@@ -17,8 +17,9 @@ MVP implements a **subset of the Web API** only.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | POST | `/v1/auth/login` | issue bearer token |
-| POST | `/v1/orders` | place market order |
-| DELETE | `/v1/orders/{id}` | cancel (Bit 11) |
+| POST | `/v1/orders` | place market, limit, stop, or stop-limit order |
+| PATCH | `/v1/orders/{id}` | modify a pending order (Bit 11) |
+| DELETE | `/v1/orders/{id}` | cancel a pending or accepted order (Bit 11) |
 | GET | `/v1/accounts/{id}` | balance/equity/margin |
 | GET | `/v1/accounts/{id}/positions` | positions |
 | POST | `/v1/accounts/{id}/positions/{symbol}/close` | close a netting position |
@@ -30,7 +31,23 @@ MVP implements a **subset of the Web API** only.
 | GET | `/healthz`, `/readyz` | liveness/readiness |
 | GET | `/metrics` | Prometheus |
 
-Later additions: pending orders, SL/TP, statements, reports, tenants, challenges.
+Pending order fields on `POST /v1/orders`: `order_type` is `market`, `limit`, `stop`, or `stop_limit`;
+`limit_price` and `stop_price` are decimal strings at the symbol price scale; `time_in_force` is
+`gtc`, `day`, or `gtd`; `expires_at_micros` is required for `gtd` and forbidden for `gtc`/`day`.
+`PlaceOrder` also accepts optional `sl` and `tp` decimal strings (aliases `stop_loss`,
+`take_profit`), validated against the side and reference price. `PATCH /v1/orders/{id}` accepts any
+subset of `qty`, `limit_price`, `stop_price`, `time_in_force`, `expires_at_micros`, `sl`, `tp`;
+send an empty string for `sl`/`tp` to clear it, and empty changes are rejected. `DELETE /v1/orders/{id}` cancels
+a pending, active protective, or legacy accepted order; cancelling one protective order cancels
+its OCO sibling. `POST /v1/accounts/{account_id}/positions/{symbol}/close` accepts optional `qty`
+for partial close; omit or null to close the full position. Both routes require `Idempotency-Key` and enforce session
+account ownership and tenant scope. `OrderView` includes `limit_price`, `stop_price`,
+`time_in_force`, `expires_at_micros`, `triggered`, `triggered_ts_micros`, `updated_ts_micros`, and
+`slippage`. `SymbolView` includes `next_session_close_micros`, `stops_level_ticks`, and
+`freeze_level_ticks`. `OrderView` adds `sl`, `tp`, `parent_order_id`, and state `active`;
+`PositionView` adds `stop_loss` and `take_profit` derived from active protective orders.
+
+Later additions: SL/TP, statements, reports, tenants, full challenge admin.
 
 ## 3. Request/response conventions
 
@@ -38,8 +55,9 @@ Later additions: pending orders, SL/TP, statements, reports, tenants, challenges
   float) to avoid precision loss. Document the encoding per field.
 - Every mutating request accepts `Idempotency-Key`.
 - Errors: `{ "code": "NO_MONEY", "message": "...", "request_id": "..." }`; stable codes from the
-  reject catalog (04/§10). HTTP status maps: 400 validation, 402 no money, 409 duplicate,
-  429 rate limit, 503 unavailable.
+  reject catalog (04/§10). HTTP status maps: 400 validation, 402 no money, 409 duplicate or order
+  state conflict (`ORDER_TOO_CLOSE`, `ORDER_FROZEN`, `ORDER_NOT_CANCELLABLE`,
+  `IDEMPOTENCY_CONFLICT`, `DUPLICATE_ORDER_ID`), 429 rate limit, 503 unavailable.
 - Pagination: cursor-based.
 - Time: RFC3339 with µs; engine seq included for ordering.
 

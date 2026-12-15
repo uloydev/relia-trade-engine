@@ -62,11 +62,14 @@ Ledger events carry a `txn_id` = deterministic UUIDv8 derived from `(shard_id, s
 
 | Type | Payload | Preconditions | Emits | Rejects |
 | --- | --- | --- | --- | --- |
-| `PlaceOrder` | `client_order_id`, `symbol_id`, `side`, `order_type`, `qty_minor`, `limit_price_minor?`, `stop_price_minor?`, `sl_minor?`, `tp_minor?` | full validation pipeline (04/§9) | `OrderAccepted` → `OrderFilled`/`OrderPartiallyFilled` + position events | see `27` |
-| `CancelOrder` | `order_id` | order open | `OrderCancelled` | `ORDER_NOT_FOUND`, `ORDER_NOT_CANCELLABLE` |
-| `ModifyOrder` | `order_id`, new price/qty/sl/tp | order open, not filled | `OrderModified` | `ORDER_NOT_FOUND`, `INVALID_ARGUMENT` |
+| `PlaceOrder` | `client_order_id`, `symbol_id`, `side`, `order_type`, `qty_minor`, `limit_price_minor?`, `stop_price_minor?`, `sl_minor?`, `tp_minor?` | legacy market-only path kept for deterministic replay of old logs; 04/§9 validation | `OrderAccepted` → `OrderFilled` + position events | see `27` |
+| `PlaceOrderV2` | `PlaceOrder` fields (including optional `sl`/`tp`) + `time_in_force` (`gtc`/`day`/`gtd`), `expires_at_micros?` | full validation (04/§9); price fields required/forbidden per order type; GTD expiry required and future | `OrderAccepted` → immediate `OrderFilled` + position events, or `Pending` resting order | see `27`, `ORDER_TOO_CLOSE` |
+| `CancelOrder` | `order_id` | order state `Pending` or legacy `Accepted`; ownership/tenant; freeze level | `OrderCancelled` | `ORDER_NOT_FOUND`, `ORDER_NOT_CANCELLABLE`, `ORDER_FROZEN`, `TENANT_MISMATCH` |
+| `ModifyOrder` | `order_id`, `qty?`, `limit_price?`, `stop_price?`, `time_in_force?`, `expires_at_micros?` | order state `Pending`; ownership/tenant; non-empty change; triggered Stop limit keeps stop price; stops/freeze levels; margin recheck; re-evaluates trigger | `OrderModified` → `OrderFilled` if marketable, else stays `Pending` or `OrderRejected{NO_MONEY}` | `ORDER_NOT_FOUND`, `ORDER_NOT_CANCELLABLE`, `INVALID_ARGUMENT`, `ORDER_TOO_CLOSE`, `ORDER_FROZEN`, `NO_MONEY` |
+| `ModifyOrderV2` | `ModifyOrder` fields + `sl?`, `tp?`, `clear_sl`, `clear_tp` | same as `ModifyOrder` plus side-aware SL/TP validation against resulting reference price; `clear_*` cannot combine with replacement | same as `ModifyOrder`; updates stored protection for future fill | same as `ModifyOrder` |
 | `ClosePosition` | `symbol_id`, `qty_minor?` (null = all) | position open | fill + `PositionReduced`/`PositionClosed` | `POSITION_NOT_FOUND`, `NO_MONEY` |
 | `FreezeSymbol` | `symbol_id`, `frozen`, `reason` | elevated scope | `SymbolTradingHalted` / `SymbolTradingResumed` | `INVALID_ARGUMENT` |
+| `RecordQuote` | `symbol_id`, `bid_minor`, `ask_minor`, `quote_seq`, `source_ts_micros`, `accepted` | symbol exists; accepted quotes update quote and trigger pending watcher when session open and symbol unfrozen | `QuoteRecorded`; then `OrderFilled`, `OrderRejected`, position/risk/challenge events for triggered orders | `SYMBOL_UNKNOWN` |
 
 ### 3.3 Prop-firm
 
@@ -74,6 +77,21 @@ Ledger events carry a `txn_id` = deterministic UUIDv8 derived from `(shard_id, s
 | --- | --- | --- |
 | `StartChallenge` | `account_id`, rule set | `ChallengeStarted` |
 | `ResetChallenge` | `challenge_id` | `ChallengeReset` |
+
+Protective lifecycle notes: entry fills with attached SL/TP emit `OrderAccepted` for the entry,
+then fill/position events, then `OrderAccepted` for active SL (Stop, opposite side) and TP (Limit,
+opposite side) sharing `parent_order_id`. Protective fills emit `OrderFilled` + position events,
+then cancel the OCO sibling with `OrderCancelled` reason `oco_sibling`. Position changes from
+partial close or entries emit `OrderModified` when active protective quantities are resized;
+full close/flip/replacement cancel with reasons `position_closed`, `position_flipped`, or
+`replaced`. ClosePosition emits a market `OrderAccepted`/`OrderFilled` pair with partial qty.
+
+Ordering notes: `Apply` sweeps due expiry entries in ascending `OrderId` order before dispatching a
+non-duplicate command, so expiry events precede the command events. Quote-triggered orders are
+evaluated in ascending `OrderId` (FIFO) order. Stop/Stop-Limit gap fills record the current side
+quote as fill price and store `requested_price` and adverse `slippage` on the deal. Account status
+changes to `StopOut`, `Suspended`, or `Closed` cancel remaining pending orders in ascending
+`OrderId` order.
 
 ## 4. Event envelope
 
@@ -123,8 +141,8 @@ Event types and payloads:
 | `OrderFilled` | `order_id`, `deal_id`, `qty_minor`, `price_minor`, `commission_minor`, `realized_pnl_minor` |
 | `OrderPartiallyFilled` | `order_id`, `deal_id`, `qty_minor`, `price_minor`, `remaining_minor` |
 | `OrderCancelled` | `order_id`, `reason` |
-| `OrderExpired` | `order_id`, `reason` |
-| `OrderModified` | `order_id`, `limit_price_minor?`, `stop_price_minor?`, `sl_minor?`, `tp_minor?` |
+| `OrderExpired` | `order_id`, `reason` (emitted by deterministic expiry sweep before command dispatch) |
+| `OrderModified` | `order_id`, `qty_minor`, `limit_price_minor?`, `stop_price_minor?`, `time_in_force`, `expires_at_micros?`, `triggered` |
 
 ### 4.4 Positions (netting)
 

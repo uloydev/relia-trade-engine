@@ -50,6 +50,8 @@ Stable codes are the client contract. Codes are never renumbered or reused.
 | `SYMBOL_FROZEN` | 409 | no | Trading halted / circuit breaker |
 | `ACCOUNT_INACTIVE` | 409 | no | Suspended/closed |
 | `ORDER_NOT_CANCELLABLE` | 409 | no | Terminal or already filled |
+| `ORDER_TOO_CLOSE` | 409 | no | Pending trigger or reference price within stops level of current side price |
+| `ORDER_FROZEN` | 409 | no | Modify or cancel within freeze level of the order reference price |
 | `DUPLICATE_ORDER_ID` | 409 | no | client_order_id already used |
 | `IDEMPOTENCY_CONFLICT` | 409 | no | Same key, different payload |
 | `PRICE_DEVIATION` | 409 | no | Fill price outside deviation policy |

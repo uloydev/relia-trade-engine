@@ -248,6 +248,66 @@ paths:
         '503':
           $ref: '#/components/responses/Unavailable'
 
+  /v1/orders/{order_id}:
+    patch:
+      tags: [trading]
+      summary: Modify a pending order
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModifyOrderRequest'
+      responses:
+        '200':
+          description: Order result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          $ref: '#/components/responses/PaymentRequired'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      tags: [trading]
+      summary: Cancel a pending or accepted order
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Order result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
   /v1/accounts/{account_id}/positions/{symbol}/close:
     post:
       tags: [trading]
@@ -481,6 +541,15 @@ components:
         format: uint64
         minimum: 1
         example: 1
+    OrderId:
+      name: order_id
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: uint64
+        minimum: 1
+        example: 1
 
   responses:
     BadRequest:
@@ -551,6 +620,11 @@ components:
       type: string
       enum: [market, limit, stop, stop_limit]
 
+    TimeInForce:
+      type: string
+      enum: [gtc, day, gtd]
+      description: GTC rests until cancelled or max age; DAY expires at next session close; GTD expires at explicit expires_at_micros.
+
     OrderState:
       type: string
       enum:
@@ -560,6 +634,8 @@ components:
         - rejected
         - cancelled
         - expired
+        - pending
+        - active
 
     HealthResponse:
       type: object
@@ -641,6 +717,9 @@ components:
         - qty_step
         - contract_size
         - session_status
+        - next_session_close_micros
+        - stops_level_ticks
+        - freeze_level_ticks
         - frozen
       properties:
         symbol_id:
@@ -672,6 +751,16 @@ components:
         session_status:
           type: string
           enum: [open, closed]
+        next_session_close_micros:
+          type: integer
+          format: uint64
+          nullable: true
+        stops_level_ticks:
+          type: integer
+          minimum: 0
+        freeze_level_ticks:
+          type: integer
+          minimum: 0
         frozen:
           type: boolean
 
@@ -775,6 +864,8 @@ components:
         - mark_price
         - unrealized_pnl
         - required_margin
+        - stop_loss
+        - take_profit
       properties:
         symbol_id:
           type: integer
@@ -793,6 +884,14 @@ components:
           $ref: '#/components/schemas/Decimal'
         required_margin:
           $ref: '#/components/schemas/Decimal'
+        stop_loss:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+          description: Active attached stop-loss protection price, if any.
+        take_profit:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+          description: Active attached take-profit protection price, if any.
 
     OrderView:
       type: object
@@ -805,6 +904,21 @@ components:
         - order_type
         - qty
         - state
+        - limit_price
+        - stop_price
+        - time_in_force
+        - expires_at_micros
+        - triggered
+        - triggered_ts_micros
+        - updated_ts_micros
+        - fill_price
+        - slippage
+        - sl
+        - tp
+        - parent_order_id
+        - deal_id
+        - reject_code
+        - realized_pnl
         - created_ts_micros
       properties:
         order_id:
@@ -825,9 +939,47 @@ components:
           $ref: '#/components/schemas/Decimal'
         state:
           $ref: '#/components/schemas/OrderState'
+        limit_price:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+        stop_price:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+        time_in_force:
+          $ref: '#/components/schemas/TimeInForce'
+        expires_at_micros:
+          type: integer
+          format: uint64
+          nullable: true
+        triggered:
+          type: boolean
+        triggered_ts_micros:
+          type: integer
+          format: uint64
+          nullable: true
+        updated_ts_micros:
+          type: integer
+          format: uint64
+          nullable: true
         fill_price:
           $ref: '#/components/schemas/Decimal'
           nullable: true
+        slippage:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+        sl:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+          description: Attached stop-loss on an entry order.
+        tp:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+          description: Attached take-profit on an entry order.
+        parent_order_id:
+          type: integer
+          format: uint64
+          nullable: true
+          description: Set on protective SL/TP orders; identifies the entry order and OCO pair.
         deal_id:
           type: integer
           format: uint64
@@ -867,6 +1019,61 @@ components:
           allOf:
             - $ref: '#/components/schemas/OrderType'
           default: market
+        limit_price:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+          description: Required for limit and stop_limit; forbidden for market and stop.
+        stop_price:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+          description: Required for stop and stop_limit; forbidden for market and limit.
+        time_in_force:
+          allOf:
+            - $ref: '#/components/schemas/TimeInForce'
+          default: gtc
+          nullable: true
+        expires_at_micros:
+          type: integer
+          format: uint64
+          nullable: true
+          description: Required for gtd and must be in the future; forbidden for gtc and day.
+        sl:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+          description: Optional attached stop loss; below reference for buy, above for sell.
+        tp:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+          description: Optional attached take profit; above reference for buy, below for sell.
+
+    ModifyOrderRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        qty:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+        limit_price:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+        stop_price:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+        time_in_force:
+          $ref: '#/components/schemas/TimeInForce'
+          nullable: true
+        expires_at_micros:
+          type: integer
+          format: uint64
+          nullable: true
+        sl:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+          description: Replace attached stop loss; empty string clears it.
+        tp:
+          $ref: '#/components/schemas/Decimal'
+          nullable: true
+          description: Replace attached take profit; empty string clears it.
 
     ClosePositionRequest:
       type: object
@@ -875,7 +1082,7 @@ components:
         qty:
           $ref: '#/components/schemas/Decimal'
           nullable: true
-          description: Omit or null to close the full position.
+          description: Partial close quantity; omit or null to close the full position.
 
     DepositRequest:
       type: object

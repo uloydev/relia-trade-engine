@@ -41,13 +41,21 @@ Each symbol carries a contract specification:
 | `min_qty`, `max_qty`, `qty_step` | volume bounds |
 | `contract_size` | units per lot |
 | `profit_currency`, `margin_currency` | currencies of P/L and margin |
-| `sessions` | trading calendar (open/close/breaks/DST) |
+| `calendar` | per-symbol IANA timezone, weekly sessions with breaks and overnight/weekend wraps, date overrides for holidays/early close, optional GTC max age |
+| `stops_level_ticks`, `freeze_level_ticks` | price distance guard rails; `0` disables |
 | `swap_profile` | overnight swap config (Phase 2) |
 | `margin_model` | fixed/tiered/spread |
 | `spread_markup` | per group override |
 | `execution_profile` | fill behavior |
 
-Symbol registry is versioned; changes are events so replay is deterministic.
+Order schema v3 appends `sl`, `tp`, and `parent_order_id`; protective orders expose
+`parent_order_id` and may be identified as Stop loss (Stop) or Take profit (Limit) in views.
+ClosePosition accepts optional partial quantity and adjusts protection deterministically.
+Legacy
+`trading_open=true` snapshots upcast to a 24/7 UTC daily calendar and `trading_open=false` to a
+closed calendar. Per-symbol/order expiry config ships in Bit 11; broker/group/account override
+layers are deferred to Bit 14/9. Snapshot schema v2 adds calendar, stops/freeze levels, and pending
+order fields; v1 snapshots decode legacy structs and upcast on open.
 
 ## 4. Money (see ADR-003)
 
@@ -62,8 +70,10 @@ Received ─validate→ Validated ─fill→ Filled (terminal)
    │                    │
    ├─reject→ Rejected    ├─partfill→ PartiallyFilled ─→ Filled/Cancelled
    └                     └─expire→ Expired
-Pending kinds add: Pending → Triggered → (market path) ; Cancelled (terminal)
-Protective: Active → Triggered → Filled/Cancelled
+Pending kinds add: Pending → (trigger/fill) Filled or Pending(triggered) → Filled/Rejected;
+Pending → Cancelled/Expired (terminal)
+Protective: Active (created on entry fill) → Filled (reduce-only) or Cancelled (OCO sibling,
+position closed, replaced, account inactive)
 ```
 
 ### 5.2 Position (netting)
@@ -88,6 +98,17 @@ Invariant: at most one net position per (account, symbol).
 8. Idempotency: applying the same command twice (same idempotency key) is a no-op.
 9. Replay from any snapshot yields identical state hash.
 10. Money operations never overflow silently (checked; reject on overflow).
+11. Pending indexes equal the derived set of orders in `Pending`; expiry schedule equals pending
+    orders with `expires_at_micros`.
+12. No order fills more than once; an order has at most one deal; pending orders hold no margin.
+13. Expiry sweep precedes dispatch for non-duplicate commands and is driven only by recorded
+    timestamps, never a wall clock.
+14. Active protective SL/TP orders share a `parent_order_id`, are reduce-only, never flip a
+    position, and OCO guarantees at most one fills; cancelled siblings use reason `oco_sibling`.
+15. Active protective order quantities equal the absolute remaining position quantity; partial
+    close shrinks them, full close or flip cancels them.
+16. Pending expiry schedule contains only Pending orders with expiry; Active protective orders
+    have no expiry and appear in the symbol resting index.
 
 ## 7. Event taxonomy (versioned)
 
@@ -95,7 +116,7 @@ Invariant: at most one net position per (account, symbol).
 | --- | --- |
 | Account | `AccountOpened`, `AccountStatusChanged`, `LeverageChanged` |
 | Ledger | `Deposited`, `Withdrawn`, `Adjusted`, `CommissionCharged`, `NBPWriteOff` |
-| Order | `OrderAccepted`, `OrderRejected`, `OrderFilled`, `OrderCancelled`, `OrderExpired` |
+| Order | `OrderAccepted`, `OrderRejected`, `OrderFilled`, `OrderCancelled`, `OrderExpired`, `OrderModified` |
 | Position | `PositionOpened`, `PositionIncreased`, `PositionReduced`, `PositionClosed`, `PositionFlipped` |
 | Risk | `MarginCallTriggered`, `StopOutExecuted`, `ExposureLimitBreached` |
 | Market | `QuoteRecorded`, `SymbolStale`, `BarClosed` |
@@ -107,6 +128,6 @@ on replay; historical meaning is never rewritten.
 ## 8. Command taxonomy
 
 Commands are the inputs to the replicated log: `OpenAccount`, `Deposit`, `Withdraw`,
-`PlaceOrder`, `CancelOrder`, `ModifyOrder`, `ClosePosition`, `SetLeverage`, `FreezeSymbol`,
-`ResetChallenge`, etc. Each has an idempotency key and a deterministic apply result
+`PlaceOrder` (legacy market-only), `PlaceOrderV2` (pending types, TIF, expiry), `CancelOrder`,
+`ModifyOrder`, `ClosePosition`, `SetLeverage`, `FreezeSymbol`, `ResetChallenge`, etc. Each has an idempotency key and a deterministic apply result
 (`Ok(events) | Err(reason)`). Rejections are recorded as events too (auditable).
