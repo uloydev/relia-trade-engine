@@ -1,0 +1,393 @@
+//! Deterministic state types for the engine core.
+
+use std::collections::BTreeMap;
+
+use relia_types::{
+    AccountId, ChallengeId, DealId, ErrorCode, GroupId, Money, OrderId, Price, Qty, Seq, ShardId,
+    SymbolId, TenantId, Timestamp, TxnId,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::command::{Command, CommandResponse};
+
+/// Schema version of the serialized state.
+pub const CORE_SCHEMA_VERSION: u32 = 1;
+/// Account currency scale in the MVP (USD cents).
+pub const MONEY_SCALE: u8 = 2;
+/// Quotes older than this are stale and block new orders.
+pub const STALE_AFTER_MICROS: u64 = 3_000_000;
+/// Margin call at 100% margin level.
+pub const DEFAULT_MARGIN_CALL_BPS: i64 = 10_000;
+/// Stop-out at 50% margin level.
+pub const DEFAULT_STOP_OUT_BPS: i64 = 5_000;
+
+/// Order side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Buy,
+    Sell,
+}
+
+impl Side {
+    /// Sign of a position opened on this side: +1 buy, -1 sell.
+    pub const fn sign(self) -> i64 {
+        match self {
+            Self::Buy => 1,
+            Self::Sell => -1,
+        }
+    }
+
+    /// Opposite side.
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Buy => Self::Sell,
+            Self::Sell => Self::Buy,
+        }
+    }
+}
+
+/// Order type. MVP accepts market orders only; other variants are rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderType {
+    Market,
+    Limit,
+    Stop,
+    StopLimit,
+}
+
+/// Order lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderState {
+    Accepted,
+    PartiallyFilled,
+    Filled,
+    Rejected,
+    Cancelled,
+    Expired,
+}
+
+/// Account lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountStatus {
+    Active,
+    MarginCall,
+    StopOut,
+    Suspended,
+    Closed,
+}
+
+/// Logical ledger sub-accounts from `docs/06`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerAccount {
+    ClientCash,
+    ClientCredit,
+    PositionPnl,
+    Commission,
+    Swap,
+    Adjustment,
+    NbpWriteoff,
+    IbRebate,
+    External,
+}
+
+/// Signed posting amount: positive is debit, negative is credit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Posting {
+    pub account: LedgerAccount,
+    pub amount: Money,
+}
+
+/// One balanced ledger transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerTransaction {
+    pub txn_id: TxnId,
+    pub account_id: AccountId,
+    pub ts_micros: Timestamp,
+    pub postings: Vec<Posting>,
+}
+
+/// Contract specification of a tradable symbol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolSpec {
+    pub symbol_id: SymbolId,
+    pub symbol: String,
+    pub display_name: String,
+    pub price_scale: u8,
+    pub tick_size: Price,
+    pub qty_scale: u8,
+    pub min_qty: Qty,
+    pub max_qty: Qty,
+    pub qty_step: Qty,
+    pub contract_size: i64,
+    pub profit_currency: String,
+    pub margin_currency: String,
+    pub trading_open: bool,
+    pub frozen: bool,
+}
+
+/// Last accepted quote for a symbol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteState {
+    pub symbol_id: SymbolId,
+    pub bid: Price,
+    pub ask: Price,
+    pub quote_seq: u64,
+    pub source_ts_micros: Timestamp,
+    pub last_update_micros: Timestamp,
+}
+
+/// Open netting position for `(account, symbol)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Position {
+    pub account_id: AccountId,
+    pub symbol_id: SymbolId,
+    /// Signed quantity: positive long, negative short.
+    pub qty: Qty,
+    pub entry_price: Price,
+    pub last_price: Price,
+    pub unrealized_pnl: Money,
+    pub required_margin: Money,
+}
+
+/// Stored order record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Order {
+    pub id: OrderId,
+    pub account_id: AccountId,
+    pub symbol_id: SymbolId,
+    pub client_order_id: String,
+    pub side: Side,
+    pub order_type: OrderType,
+    pub qty: Qty,
+    pub limit_price: Option<Price>,
+    pub stop_price: Option<Price>,
+    pub state: OrderState,
+    pub fill_price: Option<Price>,
+    pub deal_id: Option<DealId>,
+    pub reject_code: Option<ErrorCode>,
+    pub created_ts_micros: Timestamp,
+}
+
+/// Executed deal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deal {
+    pub id: DealId,
+    pub order_id: Option<OrderId>,
+    pub account_id: AccountId,
+    pub symbol_id: SymbolId,
+    pub side: Side,
+    pub qty: Qty,
+    pub price: Price,
+    pub commission: Money,
+    pub realized_pnl: Money,
+    pub ts_micros: Timestamp,
+}
+
+/// Engine account with cached aggregates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    pub id: AccountId,
+    pub tenant_id: TenantId,
+    pub group_id: GroupId,
+    pub currency: String,
+    pub leverage: u32,
+    pub status: AccountStatus,
+    pub balance: Money,
+    pub credit: Money,
+    pub floating_pnl: Money,
+    pub used_margin: Money,
+    pub equity: Money,
+    pub free_margin: Money,
+    /// `None` when used margin is zero (infinite margin level).
+    pub margin_level_bps: Option<i64>,
+    pub positions: BTreeMap<SymbolId, Position>,
+}
+
+/// Risk configuration for the shard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RiskConfig {
+    pub margin_call_bps: i64,
+    pub stop_out_bps: i64,
+    pub stop_out_target_bps: i64,
+    pub nbp_enabled: bool,
+    pub max_leverage: u32,
+}
+
+impl Default for RiskConfig {
+    fn default() -> Self {
+        Self {
+            margin_call_bps: DEFAULT_MARGIN_CALL_BPS,
+            stop_out_bps: DEFAULT_STOP_OUT_BPS,
+            stop_out_target_bps: 10_000,
+            nbp_enabled: true,
+            max_leverage: 1000,
+        }
+    }
+}
+
+/// Challenge phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChallengePhase {
+    Phase1,
+    Phase2,
+    Funded,
+}
+
+/// Prop-firm rule identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleCode {
+    ProfitTarget,
+    MaxDailyLoss,
+    MaxTotalDrawdown,
+    MinTradingDays,
+    Consistency,
+}
+
+/// Challenge rule snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChallengeRules {
+    pub profit_target: Money,
+    pub max_daily_loss: Money,
+    pub max_total_drawdown: Money,
+    pub min_trading_days: u32,
+    pub max_consistency_bps: Option<i64>,
+}
+
+/// Prop-firm challenge state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Challenge {
+    pub id: ChallengeId,
+    pub account_id: AccountId,
+    pub phase: ChallengePhase,
+    pub rules: ChallengeRules,
+    pub started_ts_micros: Timestamp,
+    pub start_balance: Money,
+    pub peak_equity: Money,
+    pub day_start_equity: Money,
+    pub current_day: u64,
+    pub trading_days: u32,
+    pub best_day_profit: Money,
+    pub violated: Vec<RuleCode>,
+    pub passed: bool,
+    pub failed: bool,
+    pub reason: Option<String>,
+}
+
+/// Idempotency record: same key and payload returns the original response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdempotencyRecord {
+    pub tenant_id: TenantId,
+    pub account_id: Option<AccountId>,
+    pub command: Command,
+    pub response: CommandResponse,
+}
+
+/// Full deterministic engine state for one shard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    pub schema_version: u32,
+    pub shard_id: ShardId,
+    pub last_seq: Seq,
+    pub next_account_id: u64,
+    pub next_order_id: u64,
+    pub next_deal_id: u64,
+    pub next_ledger_id: u64,
+    pub next_challenge_id: u64,
+    pub accounts: BTreeMap<AccountId, Account>,
+    pub symbols: BTreeMap<SymbolId, SymbolSpec>,
+    pub quotes: BTreeMap<SymbolId, QuoteState>,
+    pub orders: BTreeMap<OrderId, Order>,
+    pub deals: BTreeMap<DealId, Deal>,
+    pub ledger: Vec<LedgerTransaction>,
+    pub idempotency: BTreeMap<String, IdempotencyRecord>,
+    pub challenges: BTreeMap<ChallengeId, Challenge>,
+    pub risk: RiskConfig,
+}
+
+impl State {
+    /// Empty state for one shard.
+    pub fn new(shard_id: ShardId) -> Self {
+        Self {
+            schema_version: CORE_SCHEMA_VERSION,
+            shard_id,
+            last_seq: Seq::ZERO,
+            next_account_id: 1,
+            next_order_id: 1,
+            next_deal_id: 1,
+            next_ledger_id: 1,
+            next_challenge_id: 1,
+            accounts: BTreeMap::new(),
+            symbols: BTreeMap::new(),
+            quotes: BTreeMap::new(),
+            orders: BTreeMap::new(),
+            deals: BTreeMap::new(),
+            ledger: Vec::new(),
+            idempotency: BTreeMap::new(),
+            challenges: BTreeMap::new(),
+            risk: RiskConfig::default(),
+        }
+    }
+
+    /// Register a symbol specification (seed or registry replay). Returns false if duplicate id.
+    pub fn add_symbol(&mut self, spec: SymbolSpec) -> bool {
+        if self.symbols.contains_key(&spec.symbol_id) {
+            return false;
+        }
+        self.symbols.insert(spec.symbol_id, spec);
+        true
+    }
+
+    /// Refresh cached account aggregates from its positions.
+    pub fn recompute_account(&mut self, account_id: AccountId) {
+        let (floating, used) = match self.accounts.get(&account_id) {
+            Some(acc) => (
+                acc.positions.values().map(|p| p.unrealized_pnl).try_fold(
+                    Money::zero(MONEY_SCALE).unwrap_or(acc.balance),
+                    |acc_pnl, pnl| acc_pnl.checked_add(pnl).ok(),
+                ),
+                acc.positions.values().map(|p| p.required_margin).try_fold(
+                    Money::zero(MONEY_SCALE).unwrap_or(acc.balance),
+                    |acc_m, m| acc_m.checked_add(m).ok(),
+                ),
+            ),
+            None => return,
+        };
+        let (Some(floating), Some(used)) = (floating, used) else {
+            return;
+        };
+        if let Some(acc) = self.accounts.get_mut(&account_id) {
+            acc.floating_pnl = floating;
+            acc.used_margin = used;
+            let equity = acc
+                .balance
+                .checked_add(acc.credit)
+                .ok()
+                .and_then(|v| v.checked_add(floating).ok())
+                .unwrap_or(acc.balance);
+            acc.equity = equity;
+            acc.free_margin = equity.checked_sub(used).unwrap_or(equity);
+            acc.margin_level_bps = margin_level_bps(equity, used);
+        }
+    }
+}
+
+/// Margin level in basis points, or `None` when used margin is zero.
+pub fn margin_level_bps(equity: Money, used_margin: Money) -> Option<i64> {
+    if used_margin.is_zero() {
+        return None;
+    }
+    let numerator = i128::from(equity.minor()) * 10_000;
+    let denominator = i128::from(used_margin.minor());
+    if denominator <= 0 {
+        return Some(0);
+    }
+    let value = numerator / denominator;
+    i64::try_from(value).ok()
+}

@@ -1,0 +1,147 @@
+//! Versioned command envelope and command catalog.
+
+use relia_types::{
+    AccountId, ChallengeId, ErrorCode, Money, OrderId, Price, Qty, ShardId, SymbolId, TenantId,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::state::{ChallengeRules, OrderType, Side};
+
+/// Current command envelope version.
+pub const COMMAND_VERSION: u16 = 1;
+
+/// Command envelope written to the Raft log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandEnvelope {
+    pub v: u16,
+    pub command_id: String,
+    pub idempotency_key: String,
+    pub tenant_id: TenantId,
+    pub shard_id: ShardId,
+    pub account_id: Option<AccountId>,
+    pub issued_at_micros: u64,
+    pub payload: Command,
+}
+
+/// Deterministic client intent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Command {
+    OpenAccount {
+        currency: String,
+        leverage: u32,
+        group_id: relia_types::GroupId,
+    },
+    Deposit {
+        amount: Money,
+        currency: String,
+        reference: String,
+    },
+    Withdraw {
+        amount: Money,
+        currency: String,
+        reference: String,
+    },
+    AdjustBalance {
+        amount: Money,
+        reason: String,
+    },
+    SetLeverage {
+        leverage: u32,
+    },
+    PlaceOrder {
+        client_order_id: String,
+        symbol_id: SymbolId,
+        side: Side,
+        order_type: OrderType,
+        qty: Qty,
+        limit_price: Option<Price>,
+        stop_price: Option<Price>,
+        sl: Option<Price>,
+        tp: Option<Price>,
+    },
+    CancelOrder {
+        order_id: OrderId,
+    },
+    ClosePosition {
+        symbol_id: SymbolId,
+        qty: Option<Qty>,
+    },
+    FreezeSymbol {
+        symbol_id: SymbolId,
+        frozen: bool,
+        reason: String,
+    },
+    StartChallenge {
+        rules: ChallengeRules,
+    },
+    ResetChallenge {
+        challenge_id: ChallengeId,
+    },
+    /// Recorded market-data input from the per-symbol quote stream.
+    RecordQuote {
+        symbol_id: SymbolId,
+        bid: Price,
+        ask: Price,
+        quote_seq: u64,
+        source_ts_micros: u64,
+        accepted: bool,
+    },
+}
+
+impl Command {
+    /// Command type name from `docs/26`.
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Self::OpenAccount { .. } => "OpenAccount",
+            Self::Deposit { .. } => "Deposit",
+            Self::Withdraw { .. } => "Withdraw",
+            Self::AdjustBalance { .. } => "AdjustBalance",
+            Self::SetLeverage { .. } => "SetLeverage",
+            Self::PlaceOrder { .. } => "PlaceOrder",
+            Self::CancelOrder { .. } => "CancelOrder",
+            Self::ClosePosition { .. } => "ClosePosition",
+            Self::FreezeSymbol { .. } => "FreezeSymbol",
+            Self::StartChallenge { .. } => "StartChallenge",
+            Self::ResetChallenge { .. } => "ResetChallenge",
+            Self::RecordQuote { .. } => "RecordQuote",
+        }
+    }
+}
+
+/// Deterministic response to a command.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandResponse {
+    pub code: Option<ErrorCode>,
+    pub account_id: Option<AccountId>,
+    pub order_id: Option<OrderId>,
+    pub deal_id: Option<relia_types::DealId>,
+    pub fill_price: Option<Price>,
+    pub filled_qty: Option<Qty>,
+    pub realized_pnl: Option<Money>,
+    pub balance: Option<Money>,
+    pub equity: Option<Money>,
+    pub margin_level_bps: Option<i64>,
+    pub challenge_id: Option<ChallengeId>,
+    pub idempotent_replay: bool,
+}
+
+impl CommandResponse {
+    /// Accepted response with all optional fields empty.
+    pub fn accepted() -> Self {
+        Self::default()
+    }
+
+    /// Rejected response carrying a stable code.
+    pub fn rejected(code: ErrorCode) -> Self {
+        Self {
+            code: Some(code),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the command was accepted.
+    pub fn is_ok(&self) -> bool {
+        self.code.is_none()
+    }
+}
