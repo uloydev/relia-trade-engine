@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Compare perf-suite JSON against stored baselines and smoke ceilings."""
+"""Compare perf-suite JSON against stored baselines and smoke ceilings.
+
+The report from scripts/perf-smoke.sh includes broker-core suites such as `orders_apply`,
+`pending_trigger`, `valuation`, `replay`, `wal_append_fsync_batch`, and `raft_single_commit`.
+"""
 from __future__ import annotations
 
 import argparse

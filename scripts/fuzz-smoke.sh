@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 MAX_TIME="${FUZZ_MAX_TIME:-10}"
-TARGETS=(wal_decode snapshot_decode api_json)
+TARGETS=(wal_decode snapshot_decode api_json command_decode)
 if cargo afl --version >/dev/null 2>&1; then
   (cd fuzz && cargo afl build --bins)
   export AFL_NO_UI=1

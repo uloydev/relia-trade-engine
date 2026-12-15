@@ -4,6 +4,8 @@
 fixed-bucket histograms and p50/p99/p999/max timings for:
 
 - `orders_apply`: 1000 market orders applied in memory.
+- `pending_trigger`: 4000 pending limit orders seeded on one symbol; 200 quotes each trigger a
+  subset in FIFO order.
 - `valuation`: 10k open positions revalued by one symbol quote tick per sample.
 - `replay`: 10k recorded commands replayed into a fresh state.
 - `wal_append_fsync_batch`: 100 batches of 10 WAL records with strict fsync.
