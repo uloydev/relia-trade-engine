@@ -1,7 +1,7 @@
 //! HTTP/JSON adapter for the Relia MVP Web API (docs/08 section 2).
 //!
 //! No business logic lives here. Every handler validates transport details, calls the injected
-//! [`Backend`], and maps errors to `{ code, message, request_id }`.
+//! [`Backend`], and maps errors to `{ code, message, request_id, retryable }`.
 
 pub mod backend;
 pub mod error;
@@ -15,7 +15,7 @@ use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use relia_types::AccountId;
+use relia_types::{AccountId, ChallengeId};
 use serde::Deserialize;
 
 pub use backend::Backend;
@@ -37,9 +37,9 @@ fn bearer_token(headers: &HeaderMap) -> Result<&str, ApiError> {
     Ok(token)
 }
 
-fn session_of(backend: &Arc<dyn Backend>, headers: &HeaderMap) -> Result<Session, ApiError> {
+async fn session_of(backend: &Arc<dyn Backend>, headers: &HeaderMap) -> Result<Session, ApiError> {
     let token = bearer_token(headers)?;
-    backend.authenticate(token)
+    backend.authenticate(token).await
 }
 
 fn idempotency_key(headers: &HeaderMap) -> Result<String, ApiError> {
@@ -69,7 +69,7 @@ async fn healthz() -> Json<HealthResponse> {
 }
 
 async fn readyz(State(backend): State<Arc<dyn Backend>>) -> Response {
-    let ready = backend.ready();
+    let ready = backend.ready().await;
     let status = if ready {
         StatusCode::OK
     } else {
@@ -79,7 +79,7 @@ async fn readyz(State(backend): State<Arc<dyn Backend>>) -> Response {
 }
 
 async fn metrics(State(backend): State<Arc<dyn Backend>>) -> Response {
-    let body = backend.metrics();
+    let body = backend.metrics().await;
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
@@ -91,7 +91,7 @@ async fn login(
     State(backend): State<Arc<dyn Backend>>,
     Json(request): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, (StatusCode, Json<ErrorEnvelope>)> {
-    backend.login(&request).map(Json).map_err(map_err)
+    backend.login(&request).await.map(Json).map_err(map_err)
 }
 
 async fn logout(
@@ -99,7 +99,7 @@ async fn logout(
     headers: HeaderMap,
 ) -> Result<Json<LogoutResponse>, (StatusCode, Json<ErrorEnvelope>)> {
     let token = bearer_token(&headers).map_err(map_err)?;
-    backend.logout(token).map_err(map_err)?;
+    backend.logout(token).await.map_err(map_err)?;
     Ok(Json(LogoutResponse { ok: true }))
 }
 
@@ -107,8 +107,8 @@ async fn symbols(
     State(backend): State<Arc<dyn Backend>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<SymbolView>>, (StatusCode, Json<ErrorEnvelope>)> {
-    let _session = session_of(&backend, &headers).map_err(map_err)?;
-    Ok(Json(backend.list_symbols()))
+    let _session = session_of(&backend, &headers).await.map_err(map_err)?;
+    Ok(Json(backend.list_symbols().await))
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,9 +121,10 @@ async fn quotes(
     headers: HeaderMap,
     Query(query): Query<QuotesQuery>,
 ) -> Result<Json<Vec<QuoteView>>, (StatusCode, Json<ErrorEnvelope>)> {
-    let session = session_of(&backend, &headers).map_err(map_err)?;
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
     backend
         .get_quotes(&session, query.symbols.as_deref())
+        .await
         .map(Json)
         .map_err(map_err)
 }
@@ -133,9 +134,10 @@ async fn account(
     headers: HeaderMap,
     Path(account_id): Path<u64>,
 ) -> Result<Json<AccountView>, (StatusCode, Json<ErrorEnvelope>)> {
-    let session = session_of(&backend, &headers).map_err(map_err)?;
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
     backend
         .get_account(&session, AccountId::new(account_id))
+        .await
         .map(Json)
         .map_err(map_err)
 }
@@ -145,9 +147,10 @@ async fn positions(
     headers: HeaderMap,
     Path(account_id): Path<u64>,
 ) -> Result<Json<Vec<PositionView>>, (StatusCode, Json<ErrorEnvelope>)> {
-    let session = session_of(&backend, &headers).map_err(map_err)?;
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
     backend
         .get_positions(&session, AccountId::new(account_id))
+        .await
         .map(Json)
         .map_err(map_err)
 }
@@ -157,9 +160,10 @@ async fn orders(
     headers: HeaderMap,
     Path(account_id): Path<u64>,
 ) -> Result<Json<Vec<OrderView>>, (StatusCode, Json<ErrorEnvelope>)> {
-    let session = session_of(&backend, &headers).map_err(map_err)?;
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
     backend
         .get_orders(&session, AccountId::new(account_id))
+        .await
         .map(Json)
         .map_err(map_err)
 }
@@ -169,10 +173,11 @@ async fn place_order(
     headers: HeaderMap,
     Json(request): Json<PlaceOrderRequest>,
 ) -> Result<Json<OrderResult>, (StatusCode, Json<ErrorEnvelope>)> {
-    let session = session_of(&backend, &headers).map_err(map_err)?;
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
     let key = idempotency_key(&headers).map_err(map_err)?;
     backend
         .place_order(&session, request, &key)
+        .await
         .map(Json)
         .map_err(map_err)
 }
@@ -183,10 +188,11 @@ async fn close_position(
     Path((account_id, symbol)): Path<(u64, String)>,
     Json(request): Json<ClosePositionRequest>,
 ) -> Result<Json<OrderResult>, (StatusCode, Json<ErrorEnvelope>)> {
-    let session = session_of(&backend, &headers).map_err(map_err)?;
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
     let key = idempotency_key(&headers).map_err(map_err)?;
     backend
         .close_position(&session, AccountId::new(account_id), &symbol, request, &key)
+        .await
         .map(Json)
         .map_err(map_err)
 }
@@ -197,10 +203,11 @@ async fn deposit(
     Path(account_id): Path<u64>,
     Json(request): Json<DepositRequest>,
 ) -> Result<Json<AccountView>, (StatusCode, Json<ErrorEnvelope>)> {
-    let session = session_of(&backend, &headers).map_err(map_err)?;
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
     let key = idempotency_key(&headers).map_err(map_err)?;
     backend
         .deposit(&session, AccountId::new(account_id), request, &key)
+        .await
         .map(Json)
         .map_err(map_err)
 }
@@ -211,10 +218,66 @@ async fn withdraw(
     Path(account_id): Path<u64>,
     Json(request): Json<WithdrawRequest>,
 ) -> Result<Json<AccountView>, (StatusCode, Json<ErrorEnvelope>)> {
-    let session = session_of(&backend, &headers).map_err(map_err)?;
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
     let key = idempotency_key(&headers).map_err(map_err)?;
     backend
         .withdraw(&session, AccountId::new(account_id), request, &key)
+        .await
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn start_challenge(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Path(account_id): Path<u64>,
+    Json(request): Json<StartChallengeRequest>,
+) -> Result<Json<ChallengeView>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
+    let key = idempotency_key(&headers).map_err(map_err)?;
+    backend
+        .start_challenge(&session, AccountId::new(account_id), request, &key)
+        .await
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn list_challenges(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Path(account_id): Path<u64>,
+) -> Result<Json<Vec<ChallengeView>>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
+    backend
+        .list_challenges(&session, AccountId::new(account_id))
+        .await
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn get_challenge(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Path(challenge_id): Path<u64>,
+) -> Result<Json<ChallengeView>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
+    backend
+        .get_challenge(&session, ChallengeId::new(challenge_id))
+        .await
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn reset_challenge(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Path(challenge_id): Path<u64>,
+) -> Result<Json<ChallengeView>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
+    let key = idempotency_key(&headers).map_err(map_err)?;
+    backend
+        .reset_challenge(&session, ChallengeId::new(challenge_id), &key)
+        .await
         .map(Json)
         .map_err(map_err)
 }
@@ -239,5 +302,11 @@ pub fn router(backend: Arc<dyn Backend>) -> Router {
         .route("/v1/orders", post(place_order))
         .route("/v1/admin/accounts/{account_id}/deposit", post(deposit))
         .route("/v1/admin/accounts/{account_id}/withdraw", post(withdraw))
+        .route(
+            "/v1/accounts/{account_id}/challenges",
+            get(list_challenges).post(start_challenge),
+        )
+        .route("/v1/challenges/{challenge_id}", get(get_challenge))
+        .route("/v1/challenges/{challenge_id}/reset", post(reset_challenge))
         .with_state(backend)
 }

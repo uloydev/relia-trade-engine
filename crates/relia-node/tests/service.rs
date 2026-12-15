@@ -1,14 +1,19 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
-use relia_api::{Backend, ClosePositionRequest, LoginRequest, PlaceOrderRequest};
-use relia_core::Clock;
-use relia_node::{DemoSeed, NodeConfig, NodeService};
-use relia_testkit::state_hash;
-use relia_types::{AccountId, Timestamp};
+use relia_api::{
+    Backend, ChallengeRulesRequest, ClosePositionRequest, LoginRequest, PlaceOrderRequest, Session,
+    StartChallengeRequest,
+};
+use relia_core::{apply_command, Clock, CommandEnvelope, State};
+use relia_node::{DemoSeed, NodeConfig, NodeError, NodeService};
+use relia_store::{LogCommand, RecordType, Wal, WalEntry};
+use relia_testkit::{apply_stream, state_hash, Step};
+use relia_types::{AccountId, ErrorCode, Seq, Timestamp};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -37,38 +42,40 @@ fn seed() -> DemoSeed {
     }
 }
 
-fn open(dir: &std::path::Path, clock: Arc<TestClock>) -> Arc<NodeService> {
+async fn open(dir: &std::path::Path, clock: Arc<TestClock>) -> Arc<NodeService> {
     let clock_trait: Arc<dyn Clock + Send + Sync> = clock;
-    NodeService::open(NodeConfig::new(dir), seed(), clock_trait).unwrap()
+    NodeService::open(NodeConfig::new(dir), seed(), clock_trait)
+        .await
+        .unwrap()
 }
 
-fn login(service: &NodeService) -> relia_api::Session {
+async fn login(service: &NodeService) -> Session {
     let response = service
         .login(&LoginRequest {
             email: "trader@relia.local".into(),
             password: "relia-test".into(),
         })
+        .await
         .unwrap();
-    service.authenticate(&response.token).unwrap()
+    service.authenticate(&response.token).await.unwrap()
 }
 
-#[test]
-fn backend_deposit_order_position_equity_close_and_restart() {
+#[tokio::test]
+async fn backend_deposit_order_position_equity_close_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(TestClock::at(1_000_000_000));
-    let service = open(dir.path(), clock.clone());
-    let session = login(&service);
+    let service = open(dir.path(), clock.clone()).await;
+    let session = login(&service).await;
     let account_id = session.account_ids[0];
     assert_eq!(account_id, AccountId::new(1));
 
-    let account = service.get_account(&session, account_id).unwrap();
+    let account = service.get_account(&session, account_id).await.unwrap();
     assert_eq!(account.balance, "100000.00");
     assert_eq!(account.equity, "100000.00");
     assert_eq!(account.positions_count, 0);
 
-    let quotes = service.get_quotes(&session, Some("EURUSD")).unwrap();
+    let quotes = service.get_quotes(&session, Some("EURUSD")).await.unwrap();
     assert_eq!(quotes.len(), 1);
-    // First refresh advances the synthetic feed from the seq 1 seed to seq 2.
     assert_eq!(quotes[0].bid, "1.08418");
     assert_eq!(quotes[0].ask, "1.08430");
     assert_eq!(quotes[0].spread, "0.00012");
@@ -84,6 +91,7 @@ fn backend_deposit_order_position_equity_close_and_restart() {
             },
             "order-key-1",
         )
+        .await
         .unwrap();
     assert_eq!(result.order.state, "filled");
     assert_eq!(result.order.fill_price.as_deref(), Some("1.08430"));
@@ -91,17 +99,16 @@ fn backend_deposit_order_position_equity_close_and_restart() {
     assert_eq!(result.account.positions_count, 1);
     assert_eq!(result.account.balance, "100000.00");
 
-    let positions = service.get_positions(&session, account_id).unwrap();
+    let positions = service.get_positions(&session, account_id).await.unwrap();
     assert_eq!(positions.len(), 1);
     assert_eq!(positions[0].symbol, "EURUSD");
     assert_eq!(positions[0].side, "buy");
     assert_eq!(positions[0].qty, "5.00");
     assert_eq!(positions[0].unrealized_pnl, "-60.00");
-    let account = service.get_account(&session, account_id).unwrap();
+    let account = service.get_account(&session, account_id).await.unwrap();
     assert_eq!(account.equity, "99940.00");
     assert_eq!(account.used_margin, "5420.90");
 
-    // Duplicate idempotency key returns the original filled order without a second fill.
     let replay = service
         .place_order(
             &session,
@@ -113,10 +120,15 @@ fn backend_deposit_order_position_equity_close_and_restart() {
             },
             "order-key-1",
         )
+        .await
         .unwrap();
     assert_eq!(replay.order.order_id, result.order.order_id);
     assert_eq!(
-        service.get_positions(&session, account_id).unwrap().len(),
+        service
+            .get_positions(&session, account_id)
+            .await
+            .unwrap()
+            .len(),
         1
     );
 
@@ -128,72 +140,74 @@ fn backend_deposit_order_position_equity_close_and_restart() {
             ClosePositionRequest::default(),
             "close-key-1",
         )
+        .await
         .unwrap();
     assert_eq!(close.order.state, "filled");
     assert_eq!(close.order.realized_pnl.as_deref(), Some("-60.00"));
     assert_eq!(close.account.positions_count, 0);
     assert_eq!(close.account.balance, "99940.00");
     assert_eq!(
-        service.get_positions(&session, account_id).unwrap().len(),
+        service
+            .get_positions(&session, account_id)
+            .await
+            .unwrap()
+            .len(),
         0
     );
-    let orders = service.get_orders(&session, account_id).unwrap();
+    let orders = service.get_orders(&session, account_id).await.unwrap();
     assert_eq!(orders.len(), 2);
     assert!(orders.iter().all(|o| o.state == "filled"));
 
-    let before = state_hash(&service.state_snapshot().unwrap());
+    let before = state_hash(&service.state_snapshot());
     drop(service);
 
-    // Restart from the same WAL: state hash is identical.
     let later = Arc::new(TestClock::at(2_000_000_000));
-    let reopened = open(dir.path(), later);
-    let after = state_hash(&reopened.state_snapshot().unwrap());
+    let reopened = open(dir.path(), later).await;
+    let after = state_hash(&reopened.state_snapshot());
     assert_eq!(before, after);
-    let session = login(&reopened);
-    let account = reopened.get_account(&session, account_id).unwrap();
+    let session = login(&reopened).await;
+    let account = reopened.get_account(&session, account_id).await.unwrap();
     assert_eq!(account.balance, "99940.00");
 }
 
-#[test]
-fn auth_invalid_expired_and_logout() {
+#[tokio::test]
+async fn auth_invalid_expired_and_logout() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(TestClock::at(1_000_000_000));
-    let service = open(dir.path(), clock.clone());
-    let invalid = service.login(&LoginRequest {
-        email: "trader@relia.local".into(),
-        password: "wrong".into(),
-    });
-    assert_eq!(
-        invalid.unwrap_err().code,
-        relia_types::ErrorCode::AuthInvalid
-    );
+    let service = open(dir.path(), clock.clone()).await;
+    let invalid = service
+        .login(&LoginRequest {
+            email: "trader@relia.local".into(),
+            password: "wrong".into(),
+        })
+        .await;
+    assert_eq!(invalid.unwrap_err().code, ErrorCode::AuthInvalid);
 
     let ok = service
         .login(&LoginRequest {
             email: "trader@relia.local".into(),
             password: "relia-test".into(),
         })
+        .await
         .unwrap();
     assert!(!ok.token.is_empty());
-    let session = service.authenticate(&ok.token).unwrap();
+    let session = service.authenticate(&ok.token).await.unwrap();
     assert!(session.has_scope("trade"));
     clock.advance(3_600_000_001);
-    let expired = service.authenticate(&ok.token);
-    assert_eq!(
-        expired.unwrap_err().code,
-        relia_types::ErrorCode::AuthExpired
-    );
+    let expired = service.authenticate(&ok.token).await;
+    assert_eq!(expired.unwrap_err().code, ErrorCode::AuthExpired);
 
     let ok2 = service
         .login(&LoginRequest {
             email: "trader@relia.local".into(),
             password: "relia-test".into(),
         })
+        .await
         .unwrap();
-    service.logout(&ok2.token).unwrap();
+    service.logout(&ok2.token).await.unwrap();
     assert_eq!(
-        service.authenticate(&ok2.token).unwrap_err().code,
-        relia_types::ErrorCode::AuthInvalid
+        service.authenticate(&ok2.token).await.unwrap_err().code,
+        ErrorCode::AuthInvalid
     );
 }
 
@@ -201,11 +215,10 @@ fn auth_invalid_expired_and_logout() {
 async fn http_vertical_slice_and_error_envelope() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(TestClock::at(1_000_000_000));
-    let service = open(dir.path(), clock);
+    let service = open(dir.path(), clock).await;
     let backend: Arc<dyn Backend> = service.clone();
     let app = relia_api::router(backend);
 
-    // Health, readiness, metrics.
     let health = app
         .clone()
         .oneshot(
@@ -232,7 +245,6 @@ async fn http_vertical_slice_and_error_envelope() {
     assert!(text.contains("engine_commands_total"));
     assert!(text.contains("ticks_ingested_total"));
 
-    // Protected routes require a bearer token and return the error envelope.
     let unauth = app
         .clone()
         .oneshot(
@@ -253,7 +265,6 @@ async fn http_vertical_slice_and_error_envelope() {
         .unwrap()
         .starts_with("req-"));
 
-    // Login via HTTP.
     let login_req = Request::builder()
         .method("POST")
         .uri("/v1/auth/login")
@@ -269,7 +280,6 @@ async fn http_vertical_slice_and_error_envelope() {
     let token = login_json["token"].as_str().unwrap().to_string();
     let account_id = login_json["account_id"].as_u64().unwrap();
 
-    // Place a market order.
     let order_req = Request::builder()
         .method("POST")
         .uri("/v1/orders")
@@ -288,7 +298,6 @@ async fn http_vertical_slice_and_error_envelope() {
     assert_eq!(order_json["order"]["state"], "filled");
     assert_eq!(order_json["order"]["fill_price"], "1.08433");
 
-    // Account and positions.
     let account_req = Request::builder()
         .uri(format!("/v1/accounts/{account_id}"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
@@ -313,7 +322,6 @@ async fn http_vertical_slice_and_error_envelope() {
         serde_json::from_slice(&pos_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(pos_json.as_array().unwrap().len(), 1);
 
-    // Reject a too-large quantity with the stable envelope.
     let bad_order = Request::builder()
         .method("POST")
         .uri("/v1/orders")
@@ -337,7 +345,6 @@ async fn http_vertical_slice_and_error_envelope() {
         "Quantity is above the maximum for this symbol."
     );
 
-    // Close via HTTP.
     let close_req = Request::builder()
         .method("POST")
         .uri(format!("/v1/accounts/{account_id}/positions/EURUSD/close"))
@@ -353,4 +360,507 @@ async fn http_vertical_slice_and_error_envelope() {
     assert_eq!(close_json["order"]["realized_pnl"], "-60.00");
     assert_eq!(close_json["account"]["positions_count"], 0);
     assert_eq!(close_json["account"]["balance"], "99940.00");
+
+    // Challenge HTTP lifecycle: start, list, get, reset.
+    let start_req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/accounts/{account_id}/challenges"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("idempotency-key", "http-challenge-1")
+        .body(Body::from(
+            json!({
+                "rules": {
+                    "profit_target": "1000.00",
+                    "max_daily_loss": "500.00",
+                    "max_total_drawdown": "1000.00",
+                    "min_trading_days": 1
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let start_res = app.clone().oneshot(start_req).await.unwrap();
+    assert_eq!(start_res.status(), StatusCode::OK);
+    let start_json: Value =
+        serde_json::from_slice(&start_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(start_json["phase"], "phase1");
+    assert_eq!(start_json["status"], "active");
+    let challenge_id = start_json["challenge_id"].as_u64().unwrap();
+
+    let list_req = Request::builder()
+        .uri(format!("/v1/accounts/{account_id}/challenges"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let list_res = app.clone().oneshot(list_req).await.unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_json: Value =
+        serde_json::from_slice(&list_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(list_json.as_array().unwrap().len(), 1);
+
+    let get_req = Request::builder()
+        .uri(format!("/v1/challenges/{challenge_id}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let get_res = app.clone().oneshot(get_req).await.unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+
+    let reset_req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/challenges/{challenge_id}/reset"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("idempotency-key", "http-reset-1")
+        .body(Body::empty())
+        .unwrap();
+    let reset_res = app.clone().oneshot(reset_req).await.unwrap();
+    assert_eq!(reset_res.status(), StatusCode::OK);
+    let reset_json: Value =
+        serde_json::from_slice(&reset_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(reset_json["phase"], "phase1");
+}
+
+#[tokio::test]
+async fn openraft_single_voter_runtime_state_restart_and_no_remote_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TestClock::at(1_000_000_000));
+    let service = open(dir.path(), clock.clone()).await;
+    assert_eq!(service.leader(), Some(1));
+    assert_eq!(service.remote_rpc_calls(), 0);
+
+    let session = login(&service).await;
+    let account_id = session.account_ids[0];
+    service
+        .deposit(
+            &session,
+            account_id,
+            relia_api::DepositRequest {
+                amount: "250.00".into(),
+                currency: Some("USD".into()),
+                reference: Some("raft-test".into()),
+            },
+            "deposit-raft-1",
+        )
+        .await
+        .unwrap();
+    service
+        .place_order(
+            &session,
+            PlaceOrderRequest {
+                symbol: "EURUSD".into(),
+                side: "buy".into(),
+                qty: "1.00".into(),
+                order_type: "market".into(),
+            },
+            "order-raft-1",
+        )
+        .await
+        .unwrap();
+    service
+        .close_position(
+            &session,
+            account_id,
+            "EURUSD",
+            ClosePositionRequest::default(),
+            "close-raft-1",
+        )
+        .await
+        .unwrap();
+    let before = state_hash(&service.state_snapshot());
+    let mut direct = State::new(relia_types::ShardId::new(0));
+    for spec in relia_node::demo_symbols() {
+        direct.add_symbol(spec);
+    }
+    let wal = Wal::open(dir.path().join("wal.log"), 0).unwrap();
+    for entry in wal.entries() {
+        if entry.record_type != RecordType::Command {
+            continue;
+        }
+        let record = LogCommand::decode(&entry.payload).unwrap();
+        apply_command(
+            &mut direct,
+            &record.command,
+            Timestamp::from_micros(record.ts_micros),
+            entry.term,
+        );
+    }
+    assert_eq!(state_hash(&direct), before);
+    assert_eq!(service.leader(), Some(1));
+    assert_eq!(service.remote_rpc_calls(), 0);
+    drop(service);
+
+    let reopened = open(dir.path(), Arc::new(TestClock::at(2_000_000_000))).await;
+    assert_eq!(reopened.leader(), Some(1));
+    assert_eq!(reopened.remote_rpc_calls(), 0);
+    assert_eq!(state_hash(&reopened.state_snapshot()), before);
+    assert_eq!(reopened.state_snapshot().accounts.len(), 1);
+    assert_eq!(
+        reopened.state_snapshot().accounts[&account_id]
+            .balance
+            .to_string(),
+        "100238.00"
+    );
+}
+
+#[tokio::test]
+async fn quote_tick_through_raft_updates_state_metrics_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TestClock::at(1_000_000_000));
+    let service = open(dir.path(), clock.clone()).await;
+    service.tick_quotes(true).await.unwrap();
+    let snapshot = service.state_snapshot();
+    assert_eq!(
+        snapshot.quotes[&relia_types::SymbolId::new(1001)].quote_seq,
+        2
+    );
+    let metrics = service.metrics().await;
+    assert!(metrics.contains("ticks_ingested_total 6"));
+    assert!(metrics.contains("raft_last_applied"));
+    let before = state_hash(&snapshot);
+    drop(service);
+
+    let reopened = open(dir.path(), Arc::new(TestClock::at(2_000_000_000))).await;
+    assert_eq!(
+        reopened.state_snapshot().quotes[&relia_types::SymbolId::new(1001)].quote_seq,
+        2
+    );
+    assert_eq!(state_hash(&reopened.state_snapshot()), before);
+}
+
+#[tokio::test]
+async fn snapshot_then_tail_restart_preserves_state_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TestClock::at(1_000_000_000));
+    let service = open(dir.path(), clock.clone()).await;
+    let session = login(&service).await;
+    service.tick_quotes(true).await.unwrap();
+    service.trigger_snapshot().await.unwrap();
+    let snapshot_path = dir.path().join("snapshot.bin");
+    for _ in 0..50 {
+        if snapshot_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(snapshot_path.exists(), "snapshot was not written");
+    service
+        .deposit(
+            &session,
+            session.account_ids[0],
+            relia_api::DepositRequest {
+                amount: "50.00".into(),
+                currency: Some("USD".into()),
+                reference: Some("tail".into()),
+            },
+            "deposit-tail-1",
+        )
+        .await
+        .unwrap();
+    let before = state_hash(&service.state_snapshot());
+    drop(service);
+
+    let reopened = open(dir.path(), Arc::new(TestClock::at(2_000_000_000))).await;
+    assert_eq!(state_hash(&reopened.state_snapshot()), before);
+}
+
+fn rules(profit_target: &str, max_daily_loss: &str, max_drawdown: &str) -> ChallengeRulesRequest {
+    ChallengeRulesRequest {
+        profit_target: profit_target.into(),
+        max_daily_loss: max_daily_loss.into(),
+        max_total_drawdown: max_drawdown.into(),
+        min_trading_days: 1,
+        max_consistency_bps: None,
+    }
+}
+
+#[tokio::test]
+async fn challenge_lifecycle_profit_phase_reset_restart_and_idempotency() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TestClock::at(1_000_000_000));
+    let service = open(dir.path(), clock.clone()).await;
+    let session = login(&service).await;
+    let account_id = session.account_ids[0];
+
+    let start_req = StartChallengeRequest {
+        rules: rules("10.00", "500.00", "500.00"),
+    };
+    let started = service
+        .start_challenge(&session, account_id, start_req.clone(), "challenge-start-1")
+        .await
+        .unwrap();
+    assert_eq!(started.phase, "phase1");
+    assert_eq!(started.status, "active");
+    assert_eq!(started.start_balance, "100000.00");
+    let challenge_id = started.challenge_id;
+
+    // Duplicate start returns the original challenge without creating another.
+    let duplicate = service
+        .start_challenge(&session, account_id, start_req, "challenge-start-1")
+        .await
+        .unwrap();
+    assert_eq!(duplicate, started);
+    assert_eq!(
+        service
+            .list_challenges(&session, account_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Open a position and advance synthetic quotes until Phase 1 profit target is reached.
+    service
+        .place_order(
+            &session,
+            PlaceOrderRequest {
+                symbol: "EURUSD".into(),
+                side: "buy".into(),
+                qty: "5.00".into(),
+                order_type: "market".into(),
+            },
+            "challenge-order-1",
+        )
+        .await
+        .unwrap();
+    let mut reached = false;
+    for _ in 0..12 {
+        service.tick_quotes(true).await.unwrap();
+        let view = service.get_challenge(&session, challenge_id).await.unwrap();
+        if view.phase == "phase2" {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "profit target did not advance the challenge phase");
+    let advanced = service.get_challenge(&session, challenge_id).await.unwrap();
+    assert_eq!(advanced.phase, "phase2");
+    assert_eq!(advanced.status, "active");
+
+    // Restart preserves the challenge phase and rules.
+    let before = state_hash(&service.state_snapshot());
+    drop(service);
+    let reopened = open(dir.path(), Arc::new(TestClock::at(2_000_000_000))).await;
+    assert_eq!(state_hash(&reopened.state_snapshot()), before);
+    let session = login(&reopened).await;
+    let persisted = reopened
+        .get_challenge(&session, challenge_id)
+        .await
+        .unwrap();
+    assert_eq!(persisted.phase, "phase2");
+    assert_eq!(persisted.profit_target, "10.00");
+
+    let reset = reopened
+        .reset_challenge(&session, challenge_id, "challenge-reset-1")
+        .await
+        .unwrap();
+    assert_eq!(reset.phase, "phase1");
+    assert!(reset.violated_rules.is_empty());
+    let reset_again = reopened
+        .reset_challenge(&session, challenge_id, "challenge-reset-1")
+        .await
+        .unwrap();
+    assert_eq!(reset_again, reset);
+}
+
+#[tokio::test]
+async fn challenge_violation_authorization_and_idempotency_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TestClock::at(1_000_000_000));
+    let service = open(dir.path(), clock.clone()).await;
+    let session = login(&service).await;
+    let account_id = session.account_ids[0];
+
+    let started = service
+        .start_challenge(
+            &session,
+            account_id,
+            StartChallengeRequest {
+                rules: rules("100.00", "1.00", "100.00"),
+            },
+            "challenge-loss-1",
+        )
+        .await
+        .unwrap();
+
+    // Same key with different payload is an idempotency conflict.
+    let conflict = service
+        .start_challenge(
+            &session,
+            account_id,
+            StartChallengeRequest {
+                rules: rules("200.00", "1.00", "100.00"),
+            },
+            "challenge-loss-1",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::IdempotencyConflict);
+
+    // A losing quote move violates the daily loss limit.
+    service
+        .place_order(
+            &session,
+            PlaceOrderRequest {
+                symbol: "EURUSD".into(),
+                side: "buy".into(),
+                qty: "5.00".into(),
+                order_type: "market".into(),
+            },
+            "challenge-loss-order",
+        )
+        .await
+        .unwrap();
+    service.tick_quotes(true).await.unwrap();
+    let failed = service
+        .get_challenge(&session, started.challenge_id)
+        .await
+        .unwrap();
+    assert_eq!(failed.status, "failed");
+    assert!(failed
+        .violated_rules
+        .contains(&"max_daily_loss".to_string()));
+    assert!(failed.reason.is_some());
+    let account = service.get_account(&session, account_id).await.unwrap();
+    assert_eq!(account.status, "suspended");
+
+    let reset = service
+        .reset_challenge(&session, started.challenge_id, "challenge-loss-reset")
+        .await
+        .unwrap();
+    assert_eq!(reset.phase, "phase1");
+    assert_eq!(reset.status, "active");
+    assert!(reset.violated_rules.is_empty());
+    assert!(reset.reason.is_none());
+
+    // Wrong account and wrong tenant are rejected.
+    let wrong_account = Session {
+        token: "x".into(),
+        email: session.email.clone(),
+        tenant_id: session.tenant_id,
+        account_ids: vec![AccountId::new(999)],
+        scopes: session.scopes.clone(),
+    };
+    assert_eq!(
+        service
+            .get_challenge(&wrong_account, started.challenge_id)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        service
+            .list_challenges(&wrong_account, account_id)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
+    let wrong_tenant = Session {
+        tenant_id: relia_types::TenantId::new(2),
+        ..wrong_account
+    };
+    let tenant_session = Session {
+        account_ids: session.account_ids.clone(),
+        ..wrong_tenant
+    };
+    assert_eq!(
+        service
+            .get_challenge(&tenant_session, started.challenge_id)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::TenantMismatch
+    );
+}
+
+#[tokio::test]
+async fn legacy_wal_fails_with_clear_migration_error_and_payload_replays_same_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = State::new(relia_types::ShardId::new(0));
+    for spec in relia_node::demo_symbols() {
+        state.add_symbol(spec);
+    }
+    let shard = relia_types::ShardId::new(0);
+    let open = CommandEnvelope {
+        v: relia_core::COMMAND_VERSION,
+        command_id: "legacy-1".into(),
+        idempotency_key: "seed:open".into(),
+        tenant_id: relia_types::TenantId::new(1),
+        shard_id: shard,
+        account_id: None,
+        issued_at_micros: 1_000,
+        payload: relia_core::Command::OpenAccount {
+            currency: "USD".into(),
+            leverage: 100,
+            group_id: relia_types::GroupId::new(1),
+        },
+    };
+    let open_out = apply_command(&mut state, &open, Timestamp::from_micros(1_000), 1);
+    let account_id = open_out.response.account_id.unwrap();
+    let deposit = CommandEnvelope {
+        v: relia_core::COMMAND_VERSION,
+        command_id: "legacy-2".into(),
+        idempotency_key: "seed:deposit".into(),
+        tenant_id: relia_types::TenantId::new(1),
+        shard_id: shard,
+        account_id: Some(account_id),
+        issued_at_micros: 2_000,
+        payload: relia_core::Command::Deposit {
+            amount: relia_types::Money::parse("1000.00", 2).unwrap(),
+            currency: "USD".into(),
+            reference: "legacy".into(),
+        },
+    };
+    let direct_out = apply_command(&mut state, &deposit, Timestamp::from_micros(2_000), 1);
+    assert!(direct_out.response.is_ok());
+
+    let legacy_entries = [
+        LogCommand::new(1_000, 1, open.clone()).encode().unwrap(),
+        LogCommand::new(2_000, 1, deposit.clone()).encode().unwrap(),
+    ];
+    let mut wal = Wal::open(dir.path().join("wal.log"), 0).unwrap();
+    for (index, payload) in legacy_entries.iter().enumerate() {
+        wal.append(WalEntry::new(
+            Seq::new(index as u64 + 1),
+            1,
+            RecordType::Command,
+            payload.clone(),
+        ))
+        .unwrap();
+    }
+    drop(wal);
+
+    // Legacy frame payloads decode to the same core commands and replay to the same hash.
+    let steps: Vec<Step> = legacy_entries
+        .iter()
+        .map(|bytes| {
+            let record = LogCommand::decode(bytes).unwrap();
+            Step {
+                command: record.command,
+                ts_micros: record.ts_micros,
+                term: 1,
+            }
+        })
+        .collect();
+    let mut initial = State::new(shard);
+    for spec in relia_node::demo_symbols() {
+        initial.add_symbol(spec);
+    }
+    let (replayed, _) = apply_stream(&initial, &steps);
+    assert_eq!(state_hash(&replayed), state_hash(&state));
+
+    let clock: Arc<dyn Clock + Send + Sync> = Arc::new(TestClock::at(1_000_000_000));
+    let result = NodeService::open(NodeConfig::new(dir.path()), seed(), clock).await;
+    match result {
+        Err(NodeError::LegacyWal(message)) => {
+            assert!(message.contains("delete"));
+            assert!(
+                message.contains(".relia")
+                    || message.contains(dir.path().to_string_lossy().as_ref())
+            );
+        }
+        other => panic!("expected clear legacy WAL error, got {other:?}"),
+    }
 }

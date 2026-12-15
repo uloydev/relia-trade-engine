@@ -34,14 +34,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .unwrap_or(3600);
     let mut config = NodeConfig::new(&data_dir);
     config.session_ttl_micros = ttl_secs.saturating_mul(1_000_000);
-    let service = NodeService::open(config, seed, Arc::new(SystemClock))?;
+    let service = NodeService::open(config, seed, Arc::new(SystemClock)).await?;
 
     let ticker_service = service.clone();
     let ticker = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(1000));
         loop {
             interval.tick().await;
-            if let Err(err) = ticker_service.tick_quotes(false) {
+            if let Err(err) = ticker_service.tick_quotes(false).await {
                 tracing::warn!(error = %err.message, "quote tick failed");
             }
         }
@@ -61,6 +61,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     ticker.abort();
+    let _ = ticker.await;
+    if let Err(err) = service.trigger_snapshot().await {
+        tracing::warn!(error = %err.message, "shutdown snapshot failed");
+    }
     Ok(())
 }
 

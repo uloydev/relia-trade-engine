@@ -17,4 +17,12 @@ pub enum NodeError {
     CorruptWal(String),
     #[error("no demo account found in state")]
     NoAccount,
+    #[error("legacy WAL layout detected: {0}")]
+    LegacyWal(String),
+    #[error("invalid raft configuration: {0}")]
+    RaftConfig(String),
+    #[error("raft error: {0}")]
+    Raft(String),
+    #[error("raft leader was not elected within {0}s")]
+    StartupTimeout(u64),
 }

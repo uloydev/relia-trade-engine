@@ -1,6 +1,6 @@
 //! Wire DTOs (fixed-point values are decimal strings; never floats).
 
-use relia_types::{AccountId, TenantId};
+use relia_types::{AccountId, ChallengeId, TenantId};
 use serde::{Deserialize, Serialize};
 
 /// Authenticated session passed to backend methods.
@@ -164,4 +164,44 @@ pub struct HealthResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReadyResponse {
     pub ready: bool,
+}
+
+/// Prop-firm challenge rule input. Money fields are decimal strings.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ChallengeRulesRequest {
+    pub profit_target: String,
+    pub max_daily_loss: String,
+    pub max_total_drawdown: String,
+    pub min_trading_days: u32,
+    #[serde(default)]
+    pub max_consistency_bps: Option<i64>,
+}
+
+/// Body for starting a challenge on an account.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct StartChallengeRequest {
+    pub rules: ChallengeRulesRequest,
+}
+
+/// Challenge summary returned by the HTTP API.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChallengeView {
+    pub challenge_id: ChallengeId,
+    pub account_id: AccountId,
+    pub phase: String,
+    pub start_balance: String,
+    pub profit_target: String,
+    pub current_equity: String,
+    pub profit_progress: String,
+    pub max_daily_loss: String,
+    pub max_drawdown: String,
+    pub trading_days: u32,
+    pub status: String,
+    pub violated_rules: Vec<String>,
+    pub reason: Option<String>,
+}
+
+/// Validate a decimal string at a fixed scale without floats.
+pub fn validate_decimal(value: &str, scale: u8) -> bool {
+    relia_types::Qty::parse(value.trim(), scale).is_ok()
 }

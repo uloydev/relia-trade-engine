@@ -285,6 +285,104 @@ paths:
         '409':
           $ref: '#/components/responses/Conflict'
 
+  /v1/accounts/{account_id}/challenges:
+    get:
+      tags: [accounts]
+      summary: List prop-firm challenges for an account
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+      responses:
+        '200':
+          description: Challenges
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ChallengeView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [accounts]
+      summary: Start a prop-firm challenge on an account
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartChallengeRequest'
+      responses:
+        '200':
+          description: Started challenge
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChallengeView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/challenges/{challenge_id}:
+    get:
+      tags: [accounts]
+      summary: Get one challenge summary
+      parameters:
+        - $ref: '#/components/parameters/ChallengeId'
+      responses:
+        '200':
+          description: Challenge summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChallengeView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/challenges/{challenge_id}/reset:
+    post:
+      tags: [accounts]
+      summary: Reset a challenge to Phase 1
+      parameters:
+        - $ref: '#/components/parameters/ChallengeId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Reset challenge summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChallengeView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
   /v1/admin/accounts/{account_id}/deposit:
     post:
       tags: [admin]
@@ -374,6 +472,15 @@ components:
         type: string
         minLength: 1
         maxLength: 128
+    ChallengeId:
+      name: challenge_id
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: uint64
+        minimum: 1
+        example: 1
 
   responses:
     BadRequest:
@@ -800,4 +907,87 @@ components:
         reference:
           type: string
           maxLength: 128
+          nullable: true
+
+    ChallengeRulesRequest:
+      type: object
+      additionalProperties: false
+      required: [profit_target, max_daily_loss, max_total_drawdown, min_trading_days]
+      properties:
+        profit_target:
+          $ref: '#/components/schemas/Decimal'
+        max_daily_loss:
+          $ref: '#/components/schemas/Decimal'
+        max_total_drawdown:
+          $ref: '#/components/schemas/Decimal'
+        min_trading_days:
+          type: integer
+          minimum: 0
+        max_consistency_bps:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 10000
+          nullable: true
+
+    StartChallengeRequest:
+      type: object
+      additionalProperties: false
+      required: [rules]
+      properties:
+        rules:
+          $ref: '#/components/schemas/ChallengeRulesRequest'
+
+    ChallengeView:
+      type: object
+      required:
+        - challenge_id
+        - account_id
+        - phase
+        - start_balance
+        - profit_target
+        - current_equity
+        - profit_progress
+        - max_daily_loss
+        - max_drawdown
+        - trading_days
+        - status
+        - violated_rules
+        - reason
+      properties:
+        challenge_id:
+          type: integer
+          format: uint64
+        account_id:
+          type: integer
+          format: uint64
+        phase:
+          type: string
+          enum: [phase1, phase2, funded]
+        start_balance:
+          $ref: '#/components/schemas/Decimal'
+        profit_target:
+          $ref: '#/components/schemas/Decimal'
+        current_equity:
+          $ref: '#/components/schemas/Decimal'
+        profit_progress:
+          $ref: '#/components/schemas/Decimal'
+          description: Current equity minus start balance.
+        max_daily_loss:
+          $ref: '#/components/schemas/Decimal'
+        max_drawdown:
+          $ref: '#/components/schemas/Decimal'
+        trading_days:
+          type: integer
+          minimum: 0
+        status:
+          type: string
+          enum: [active, passed, failed]
+        violated_rules:
+          type: array
+          items:
+            type: string
+            enum: [profit_target, max_daily_loss, max_total_drawdown, min_trading_days, consistency]
+        reason:
+          type: string
           nullable: true

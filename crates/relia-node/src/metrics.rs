@@ -5,6 +5,9 @@ use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+use relia_core::{CommandResponse, EventEnvelope, EventPayload, OrderState, State};
+use relia_store::ApplyObserver;
+
 /// Node counters and gauges.
 #[derive(Debug, Default)]
 pub struct NodeMetrics {
@@ -16,6 +19,7 @@ pub struct NodeMetrics {
     pub nbp_writeoffs: AtomicU64,
     pub wal_entries: AtomicU64,
     pub last_seq: AtomicU64,
+    pub raft_last_applied: AtomicU64,
     pub positions_open: AtomicU64,
     pub orders_open: AtomicU64,
     rejections: Mutex<BTreeMap<String, u64>>,
@@ -77,7 +81,7 @@ impl NodeMetrics {
         let _ = writeln!(
             out,
             "raft_last_applied {}",
-            self.last_seq.load(Ordering::Relaxed)
+            self.raft_last_applied.load(Ordering::Relaxed)
         );
         let _ = writeln!(out, "# TYPE ticks_ingested_total counter");
         let _ = writeln!(
@@ -99,4 +103,50 @@ impl NodeMetrics {
         );
         out
     }
+}
+
+impl ApplyObserver for NodeMetrics {
+    fn on_apply(
+        &self,
+        response: &CommandResponse,
+        events: &[EventEnvelope],
+        state: &State,
+        log_index: u64,
+    ) {
+        if let Some(code) = response.code {
+            self.commands_rejected.fetch_add(1, Ordering::Relaxed);
+            self.record_rejection(code.as_str());
+        } else {
+            self.commands_ok.fetch_add(1, Ordering::Relaxed);
+        }
+        for event in events {
+            match &event.payload {
+                EventPayload::StopOutExecuted { .. } => {
+                    self.stopouts.fetch_add(1, Ordering::Relaxed);
+                }
+                EventPayload::NbpWriteOff { .. } => {
+                    self.nbp_writeoffs.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+        self.last_seq.store(state.last_seq.get(), Ordering::Relaxed);
+        self.raft_last_applied.store(log_index, Ordering::Relaxed);
+        refresh_gauges(self, state);
+    }
+}
+
+pub(crate) fn refresh_gauges(metrics: &NodeMetrics, state: &State) {
+    let positions: usize = state.accounts.values().map(|a| a.positions.len()).sum();
+    let orders_open = state
+        .orders
+        .values()
+        .filter(|o| matches!(o.state, OrderState::Accepted | OrderState::PartiallyFilled))
+        .count();
+    metrics
+        .positions_open
+        .store(positions as u64, Ordering::Relaxed);
+    metrics
+        .orders_open
+        .store(orders_open as u64, Ordering::Relaxed);
 }

@@ -3,6 +3,7 @@
 pub mod clock;
 pub mod error;
 pub mod metrics;
+pub mod network;
 pub mod seed;
 pub mod service;
 
