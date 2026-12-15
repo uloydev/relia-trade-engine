@@ -228,6 +228,102 @@ fn orders_apply() -> Result<Value, Box<dyn Error>> {
     ))
 }
 
+fn pending_trigger() -> Result<Value, Box<dyn Error>> {
+    let ts = 1_000_000_000u64;
+    let mut seq = 0u64;
+    let mut state = seeded_state();
+    let account_id = setup_account(&mut state, &mut seq, ts, "1000000.00");
+    let symbol_id = SymbolId::new(1001);
+    let qty = Qty::parse("0.01", 2)?;
+    let tick = relia_types::Price::parse("0.00001", 5)?;
+    let top_limit = relia_types::Price::parse("1.08420", 5)?;
+    let seeded_orders = 4_000u64;
+    // Seed thousands of non-marketable buy limit orders below the current ask.
+    for index in 0..seeded_orders {
+        let minor = top_limit.minor() - i64::try_from(index)? * tick.minor();
+        let limit = relia_types::Price::try_new(minor, 5)?;
+        let order = envelope(
+            &mut seq,
+            Command::PlaceOrderV2 {
+                client_order_id: format!("pending-perf-{index}"),
+                symbol_id,
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                qty,
+                limit_price: Some(limit),
+                stop_price: None,
+                sl: None,
+                tp: None,
+                time_in_force: relia_core::TimeInForce::Gtc,
+                expires_at_micros: None,
+            },
+            &format!("pending-perf:order:{index}"),
+            Some(account_id),
+            ts,
+        );
+        let outcome = apply_command(&mut state, &order, Timestamp::from_micros(ts), 1);
+        if let Some(code) = outcome.response.code {
+            return Err(format!("pending seed {index} rejected: {code}").into());
+        }
+    }
+    let seeded_pending = state
+        .orders
+        .values()
+        .filter(|o| o.order_type == OrderType::Limit && o.state == relia_core::OrderState::Pending)
+        .count();
+    assert!(seeded_pending >= 3_000);
+
+    // Each descending quote triggers the next ~10 orders that are now marketable.
+    let mut durations = Vec::with_capacity(200);
+    let mut at = ts;
+    let mut ask_minor = relia_types::Price::parse("1.08415", 5)?.minor();
+    let step = tick.minor() * 10;
+    let spread = tick.minor() * 12;
+    for quote_seq in 2..202u64 {
+        at += 1_000;
+        let ask = relia_types::Price::try_new(ask_minor, 5)?;
+        let bid = relia_types::Price::try_new(ask_minor - spread, 5)?;
+        ask_minor -= step;
+        let quote = envelope(
+            &mut seq,
+            Command::RecordQuote {
+                symbol_id,
+                bid,
+                ask,
+                quote_seq,
+                source_ts_micros: at,
+                accepted: true,
+            },
+            "",
+            None,
+            at,
+        );
+        let started = Instant::now();
+        let outcome = apply_command(&mut state, &quote, Timestamp::from_micros(at), 1);
+        durations.push(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+        if outcome.response.code.is_some() {
+            return Err("pending trigger quote rejected".into());
+        }
+    }
+    let remaining_pending = state
+        .orders
+        .values()
+        .filter(|o| o.order_type == OrderType::Limit && o.state == relia_core::OrderState::Pending)
+        .count();
+    Ok(suite_json(
+        "pending_trigger",
+        &durations,
+        json!({
+            "seeded_orders": seeded_orders,
+            "seeded_pending": seeded_pending,
+            "remaining_pending": remaining_pending,
+            "triggered_subset": seeded_pending.saturating_sub(remaining_pending),
+            "orders_per_quote_approx": 10
+        }),
+        Some("4000 pending limit orders seeded; 200 quotes each trigger a subset in FIFO order."),
+    ))
+}
+
 fn valuation() -> Result<Value, Box<dyn Error>> {
     let ts = 1_000_000_000u64;
     let mut state = seeded_state();
@@ -554,6 +650,7 @@ async fn raft_single_commit() -> Result<Value, Box<dyn Error>> {
 async fn main() -> Result<(), Box<dyn Error>> {
     let suites = vec![
         orders_apply()?,
+        pending_trigger()?,
         valuation()?,
         replay()?,
         wal_append_fsync_batch()?,

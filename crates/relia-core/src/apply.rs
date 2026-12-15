@@ -1,5 +1,7 @@
 //! Pure command application: `apply_command(state, command) -> events + response`.
 
+use std::collections::BTreeSet;
+
 use relia_types::{
     AccountId, ChallengeId, DealId, ErrorCode, Money, OrderId, Price, Qty, Seq, SymbolId,
     Timestamp, TxnId, TypeError,
@@ -11,7 +13,7 @@ use crate::risk::{unrealized_pnl, FixedLeverage, MarginModel};
 use crate::state::{
     Account, AccountStatus, Challenge, ChallengePhase, Deal, IdempotencyRecord, LedgerAccount,
     LedgerTransaction, Order, OrderState, OrderType, Position, Posting, QuoteState, RuleCode, Side,
-    State, SymbolSpec, MONEY_SCALE, STALE_AFTER_MICROS,
+    State, SymbolSpec, TimeInForce, MONEY_SCALE, STALE_AFTER_MICROS,
 };
 
 /// Result of applying one command.
@@ -656,6 +658,8 @@ fn execute_fill(
     qty: Qty,
     fill_price: Price,
     deal_order_id: Option<OrderId>,
+    requested_price: Option<Price>,
+    slippage: Option<Price>,
     ts: Timestamp,
     term: u64,
     command_id: &str,
@@ -868,6 +872,8 @@ fn execute_fill(
         commission,
         realized_pnl: realized,
         ts_micros: ts,
+        requested_price,
+        slippage,
     };
     state.deals.insert(deal_id, deal.clone());
 
@@ -890,6 +896,9 @@ fn execute_fill(
     );
     events.push(fill_event);
     events.push(emit(state, term, ts, command_id, position_event));
+    if let Some(order_id) = deal_order_id {
+        apply_fill_protection_effects(state, order_id, ts, term, command_id, &mut events);
+    }
     Ok((deal, events))
 }
 
@@ -907,7 +916,8 @@ fn apply_place_order(
         qty,
         limit_price,
         stop_price,
-        ..
+        sl,
+        tp,
     } = &envelope.payload
     else {
         return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
@@ -946,7 +956,7 @@ fn apply_place_order(
     let Some(spec) = state.symbols.get(symbol_id).cloned() else {
         return reject(state, ErrorCode::SymbolUnknown);
     };
-    if !spec.trading_open {
+    if !spec.calendar.is_open(ts) {
         return reject(state, ErrorCode::MarketClosed);
     }
     if spec.frozen {
@@ -977,6 +987,9 @@ fn apply_place_order(
     } else {
         quote.bid
     };
+    if let Err(code) = validate_protective_prices(&spec, *side, *sl, *tp, fill_price, &quote) {
+        return reject(state, code);
+    }
     let Ok(margin) = FixedLeverage.required_margin(
         fill_price,
         *qty,
@@ -1007,6 +1020,14 @@ fn apply_place_order(
         deal_id: None,
         reject_code: None,
         created_ts_micros: ts,
+        time_in_force: TimeInForce::Gtc,
+        expires_at_micros: None,
+        triggered: false,
+        triggered_ts_micros: None,
+        updated_ts_micros: None,
+        sl: *sl,
+        tp: *tp,
+        parent_order_id: None,
     };
     state.orders.insert(order_id, order);
     let accepted = emit(
@@ -1034,6 +1055,8 @@ fn apply_place_order(
         *qty,
         fill_price,
         Some(order_id),
+        None,
+        None,
         ts,
         term,
         &envelope.command_id,
@@ -1045,6 +1068,7 @@ fn apply_place_order(
         order.state = OrderState::Filled;
         order.deal_id = Some(deal.id);
         order.fill_price = Some(deal.price);
+        order.updated_ts_micros = Some(ts);
     }
     let mut events = Vec::with_capacity(1 + fill_events.len());
     events.push(accepted);
@@ -1085,6 +1109,1062 @@ fn is_on_step(qty: Qty, step: Qty) -> bool {
         return false;
     }
     qty.minor() % step.minor() == 0
+}
+
+fn side_quote_price(side: Side, quote: &QuoteState) -> Price {
+    match side {
+        Side::Buy => quote.ask,
+        Side::Sell => quote.bid,
+    }
+}
+
+fn valid_price(price: Price, spec: &SymbolSpec) -> bool {
+    price.is_positive()
+        && price.scale() == spec.price_scale
+        && spec.tick_size.minor() > 0
+        && price.minor() % spec.tick_size.minor() == 0
+}
+
+fn validate_order_prices(
+    order_type: OrderType,
+    limit_price: Option<Price>,
+    stop_price: Option<Price>,
+    spec: &SymbolSpec,
+) -> Result<(), ErrorCode> {
+    let valid_limit = |limit: Option<Price>| match limit {
+        Some(price) if valid_price(price, spec) => Ok(()),
+        _ => Err(ErrorCode::InvalidArgument),
+    };
+    let valid_stop = |stop: Option<Price>| match stop {
+        Some(price) if valid_price(price, spec) => Ok(()),
+        _ => Err(ErrorCode::InvalidArgument),
+    };
+    match order_type {
+        OrderType::Market => {
+            if limit_price.is_some() || stop_price.is_some() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            Ok(())
+        }
+        OrderType::Limit => {
+            if stop_price.is_some() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            valid_limit(limit_price)
+        }
+        OrderType::Stop => {
+            if limit_price.is_some() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            valid_stop(stop_price)
+        }
+        OrderType::StopLimit => {
+            valid_limit(limit_price)?;
+            valid_stop(stop_price)
+        }
+    }
+}
+
+fn reference_price(
+    limit_price: Option<Price>,
+    stop_price: Option<Price>,
+    side: Side,
+    quote: &QuoteState,
+) -> Price {
+    if let Some(limit) = limit_price {
+        return limit;
+    }
+    let current = side_quote_price(side, quote);
+    match stop_price {
+        Some(stop) if stop.minor() > current.minor() => stop,
+        _ => current,
+    }
+}
+
+fn price_too_close(price: Price, current: Price, spec: &SymbolSpec) -> bool {
+    if spec.stops_level_ticks == 0 {
+        return false;
+    }
+    if spec.tick_size.minor() <= 0 {
+        return true;
+    }
+    let distance = i128::from(price.minor()) - i128::from(current.minor());
+    let distance = distance.abs();
+    distance < i128::from(spec.stops_level_ticks) * i128::from(spec.tick_size.minor())
+}
+
+fn check_stops_level(
+    spec: &SymbolSpec,
+    side: Side,
+    order_type: OrderType,
+    limit_price: Option<Price>,
+    stop_price: Option<Price>,
+    quote: &QuoteState,
+) -> Result<(), ErrorCode> {
+    if spec.stops_level_ticks == 0 {
+        return Ok(());
+    }
+    let current = side_quote_price(side, quote);
+    let mut references = Vec::new();
+    match order_type {
+        OrderType::Market => {}
+        OrderType::Limit => {
+            if let Some(limit) = limit_price {
+                references.push(limit);
+            }
+        }
+        OrderType::Stop => {
+            if let Some(stop) = stop_price {
+                references.push(stop);
+            }
+        }
+        OrderType::StopLimit => {
+            if let Some(stop) = stop_price {
+                references.push(stop);
+            }
+            if let Some(limit) = limit_price {
+                references.push(limit);
+            }
+        }
+    }
+    for reference in references {
+        if price_too_close(reference, current, spec) {
+            return Err(ErrorCode::OrderTooClose);
+        }
+    }
+    Ok(())
+}
+
+fn check_freeze_level(state: &State, order: &Order, quote: &QuoteState) -> Result<(), ErrorCode> {
+    let Some(spec) = state.symbols.get(&order.symbol_id) else {
+        return Ok(());
+    };
+    if spec.freeze_level_ticks == 0 || spec.tick_size.minor() <= 0 {
+        return Ok(());
+    }
+    let Some(reference) = order.limit_price.or(order.stop_price) else {
+        return Ok(());
+    };
+    let current = side_quote_price(order.side, quote);
+    let distance = (i128::from(reference.minor()) - i128::from(current.minor())).abs();
+    if distance <= i128::from(spec.freeze_level_ticks) * i128::from(spec.tick_size.minor()) {
+        return Err(ErrorCode::OrderFrozen);
+    }
+    Ok(())
+}
+
+fn resolve_expiry(
+    spec: &SymbolSpec,
+    time_in_force: TimeInForce,
+    expires_at_micros: Option<u64>,
+    ts: Timestamp,
+) -> Result<Option<Timestamp>, ErrorCode> {
+    match time_in_force {
+        TimeInForce::Gtc => {
+            if expires_at_micros.is_some() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            match spec.calendar.gtc_max_age_days {
+                Some(days) => {
+                    let micros = u64::from(days)
+                        .checked_mul(86_400_000_000)
+                        .ok_or(ErrorCode::InvalidArgument)?;
+                    let expires = ts
+                        .checked_add_micros(micros)
+                        .map_err(|_| ErrorCode::InvalidArgument)?;
+                    Ok(Some(expires))
+                }
+                None => Ok(None),
+            }
+        }
+        TimeInForce::Day => {
+            if expires_at_micros.is_some() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            let close = spec
+                .calendar
+                .next_close(ts)
+                .ok_or(ErrorCode::MarketClosed)?;
+            Ok(Some(close))
+        }
+        TimeInForce::Gtd => {
+            let raw = expires_at_micros.ok_or(ErrorCode::InvalidArgument)?;
+            if raw <= ts.as_micros() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            Ok(Some(Timestamp::from_micros(raw)))
+        }
+    }
+}
+
+fn add_pending_index(state: &mut State, order: &Order) {
+    if !matches!(order.state, OrderState::Pending | OrderState::Active) {
+        return;
+    }
+    state
+        .pending_by_symbol
+        .entry(order.symbol_id)
+        .or_default()
+        .insert(order.id);
+    if let Some(expires) = order.expires_at_micros {
+        state
+            .expiry_schedule
+            .entry(expires)
+            .or_default()
+            .insert(order.id);
+    }
+}
+
+fn remove_pending_index(
+    state: &mut State,
+    order_id: OrderId,
+    symbol_id: SymbolId,
+    expires_at: Option<Timestamp>,
+) {
+    if let Some(orders) = state.pending_by_symbol.get_mut(&symbol_id) {
+        orders.remove(&order_id);
+        if orders.is_empty() {
+            state.pending_by_symbol.remove(&symbol_id);
+        }
+    }
+    if let Some(expires) = expires_at {
+        if let Some(orders) = state.expiry_schedule.get_mut(&expires) {
+            orders.remove(&order_id);
+            if orders.is_empty() {
+                state.expiry_schedule.remove(&expires);
+            }
+        }
+    }
+}
+
+fn sweep_expired(
+    state: &mut State,
+    ts: Timestamp,
+    term: u64,
+    causation_id: &str,
+    events: &mut Vec<EventEnvelope>,
+) {
+    let due_keys: Vec<Timestamp> = state
+        .expiry_schedule
+        .range(..=ts)
+        .map(|(key, _)| *key)
+        .collect();
+    let mut due_ids = BTreeSet::new();
+    for key in due_keys {
+        if let Some(orders) = state.expiry_schedule.get(&key) {
+            due_ids.extend(orders.iter().copied());
+        }
+    }
+    for order_id in due_ids {
+        let Some(order) = state.orders.get(&order_id).cloned() else {
+            continue;
+        };
+        if order.state != OrderState::Pending {
+            remove_pending_index(state, order.id, order.symbol_id, order.expires_at_micros);
+            continue;
+        }
+        let Some(expires) = order.expires_at_micros else {
+            continue;
+        };
+        if expires > ts {
+            continue;
+        }
+        remove_pending_index(state, order.id, order.symbol_id, order.expires_at_micros);
+        if let Some(stored) = state.orders.get_mut(&order_id) {
+            stored.state = OrderState::Expired;
+            stored.updated_ts_micros = Some(ts);
+        }
+        events.push(emit(
+            state,
+            term,
+            ts,
+            causation_id,
+            EventPayload::OrderExpired {
+                order_id,
+                reason: "expired".into(),
+            },
+        ));
+    }
+}
+
+fn cancel_pending_for_inactive_accounts(
+    state: &mut State,
+    ts: Timestamp,
+    term: u64,
+    causation_id: &str,
+    events: &mut Vec<EventEnvelope>,
+) {
+    let mut to_cancel = BTreeSet::new();
+    for order in state.orders.values() {
+        if !matches!(order.state, OrderState::Pending | OrderState::Active) {
+            continue;
+        }
+        let inactive = state
+            .accounts
+            .get(&order.account_id)
+            .map(|account| {
+                matches!(
+                    account.status,
+                    AccountStatus::StopOut | AccountStatus::Suspended | AccountStatus::Closed
+                )
+            })
+            .unwrap_or(true);
+        if inactive {
+            to_cancel.insert(order.id);
+        }
+    }
+    for order_id in to_cancel {
+        let Some(order) = state.orders.get(&order_id).cloned() else {
+            continue;
+        };
+        let reason = state
+            .accounts
+            .get(&order.account_id)
+            .map(|account| match account.status {
+                AccountStatus::StopOut => "account_stopout",
+                AccountStatus::Suspended => "account_suspended",
+                AccountStatus::Closed => "account_closed",
+                _ => "account_inactive",
+            })
+            .unwrap_or("account_inactive");
+        remove_pending_index(state, order.id, order.symbol_id, order.expires_at_micros);
+        if let Some(stored) = state.orders.get_mut(&order_id) {
+            stored.state = OrderState::Cancelled;
+            stored.updated_ts_micros = Some(ts);
+        }
+        events.push(emit(
+            state,
+            term,
+            ts,
+            causation_id,
+            EventPayload::OrderCancelled {
+                order_id,
+                reason: reason.into(),
+            },
+        ));
+    }
+}
+
+fn stop_triggered(side: Side, quote: &QuoteState, stop: Price) -> bool {
+    match side {
+        Side::Buy => quote.ask.minor() >= stop.minor(),
+        Side::Sell => quote.bid.minor() <= stop.minor(),
+    }
+}
+
+fn limit_fillable(side: Side, quote: &QuoteState, limit: Price) -> bool {
+    match side {
+        Side::Buy => quote.ask.minor() <= limit.minor(),
+        Side::Sell => quote.bid.minor() >= limit.minor(),
+    }
+}
+
+fn adverse_slippage(side: Side, requested: Price, fill: Price) -> Price {
+    let diff = match side {
+        Side::Buy => fill.minor().saturating_sub(requested.minor()).max(0),
+        Side::Sell => requested.minor().saturating_sub(fill.minor()).max(0),
+    };
+    Price::try_new(diff, requested.scale())
+        .unwrap_or_else(|_| Price::try_new(0, requested.scale()).unwrap_or(requested))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_protective_prices(
+    spec: &SymbolSpec,
+    side: Side,
+    sl: Option<Price>,
+    tp: Option<Price>,
+    reference: Price,
+    quote: &QuoteState,
+) -> Result<(), ErrorCode> {
+    for price in [sl, tp].into_iter().flatten() {
+        if !valid_price(price, spec) {
+            return Err(ErrorCode::InvalidArgument);
+        }
+    }
+    match side {
+        Side::Buy => {
+            if let Some(stop) = sl {
+                if stop.minor() >= reference.minor() {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+            }
+            if let Some(limit) = tp {
+                if limit.minor() <= reference.minor() {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+            }
+        }
+        Side::Sell => {
+            if let Some(stop) = sl {
+                if stop.minor() <= reference.minor() {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+            }
+            if let Some(limit) = tp {
+                if limit.minor() >= reference.minor() {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+            }
+        }
+    }
+    if spec.stops_level_ticks > 0 {
+        let current = side_quote_price(side, quote);
+        for price in [sl, tp].into_iter().flatten() {
+            if price_too_close(price, current, spec) {
+                return Err(ErrorCode::OrderTooClose);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cancel_order_internal(
+    state: &mut State,
+    order_id: OrderId,
+    reason: &str,
+    ts: Timestamp,
+    term: u64,
+    causation_id: &str,
+    events: &mut Vec<EventEnvelope>,
+) -> bool {
+    let Some(order) = state.orders.get(&order_id).cloned() else {
+        return false;
+    };
+    if !matches!(order.state, OrderState::Pending | OrderState::Active) {
+        return false;
+    }
+    remove_pending_index(state, order.id, order.symbol_id, order.expires_at_micros);
+    if let Some(stored) = state.orders.get_mut(&order_id) {
+        stored.state = OrderState::Cancelled;
+        stored.updated_ts_micros = Some(ts);
+    }
+    events.push(emit(
+        state,
+        term,
+        ts,
+        causation_id,
+        EventPayload::OrderCancelled {
+            order_id,
+            reason: reason.into(),
+        },
+    ));
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cancel_oco_siblings(
+    state: &mut State,
+    exclude_order_id: OrderId,
+    parent_order_id: Option<OrderId>,
+    account_id: AccountId,
+    symbol_id: SymbolId,
+    reason: &str,
+    ts: Timestamp,
+    term: u64,
+    causation_id: &str,
+    events: &mut Vec<EventEnvelope>,
+) {
+    let Some(parent) = parent_order_id else {
+        return;
+    };
+    let sibling_ids: Vec<OrderId> = state
+        .orders
+        .values()
+        .filter(|order| {
+            order.id != exclude_order_id
+                && order.account_id == account_id
+                && order.symbol_id == symbol_id
+                && order.parent_order_id == Some(parent)
+                && matches!(order.state, OrderState::Pending | OrderState::Active)
+        })
+        .map(|order| order.id)
+        .collect();
+    for sibling_id in sibling_ids {
+        cancel_order_internal(state, sibling_id, reason, ts, term, causation_id, events);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cancel_all_protective(
+    state: &mut State,
+    account_id: AccountId,
+    symbol_id: SymbolId,
+    exclude_order_id: Option<OrderId>,
+    reason: &str,
+    ts: Timestamp,
+    term: u64,
+    causation_id: &str,
+    events: &mut Vec<EventEnvelope>,
+) {
+    let ids: Vec<OrderId> = state
+        .orders
+        .values()
+        .filter(|order| {
+            order.account_id == account_id
+                && order.symbol_id == symbol_id
+                && order.parent_order_id.is_some()
+                && order.state == OrderState::Active
+                && Some(order.id) != exclude_order_id
+        })
+        .map(|order| order.id)
+        .collect();
+    for id in ids {
+        cancel_order_internal(state, id, reason, ts, term, causation_id, events);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_protective_orders(
+    state: &mut State,
+    account_id: AccountId,
+    symbol_id: SymbolId,
+    parent_order_id: OrderId,
+    position: &Position,
+    sl: Option<Price>,
+    tp: Option<Price>,
+    ts: Timestamp,
+    term: u64,
+    causation_id: &str,
+    events: &mut Vec<EventEnvelope>,
+) {
+    let Some(abs_minor) = position.qty.minor().checked_abs() else {
+        return;
+    };
+    if abs_minor == 0 {
+        return;
+    }
+    let Ok(qty) = Qty::try_new(abs_minor, position.qty.scale()) else {
+        return;
+    };
+    let opposite_side = if position.qty.minor() > 0 {
+        Side::Sell
+    } else {
+        Side::Buy
+    };
+    if let Some(stop_price) = sl {
+        let order_id = OrderId::new(state.next_order_id);
+        state.next_order_id = state.next_order_id.saturating_add(1);
+        let client_order_id = format!("sl-{order_id}");
+        let order = Order {
+            id: order_id,
+            account_id,
+            symbol_id,
+            client_order_id: client_order_id.clone(),
+            side: opposite_side,
+            order_type: OrderType::Stop,
+            qty,
+            limit_price: None,
+            stop_price: Some(stop_price),
+            state: OrderState::Active,
+            fill_price: None,
+            deal_id: None,
+            reject_code: None,
+            created_ts_micros: ts,
+            time_in_force: TimeInForce::Gtc,
+            expires_at_micros: None,
+            triggered: false,
+            triggered_ts_micros: None,
+            updated_ts_micros: None,
+            sl: None,
+            tp: None,
+            parent_order_id: Some(parent_order_id),
+        };
+        state.orders.insert(order_id, order);
+        if let Some(stored) = state.orders.get(&order_id).cloned() {
+            add_pending_index(state, &stored);
+        }
+        events.push(emit(
+            state,
+            term,
+            ts,
+            causation_id,
+            EventPayload::OrderAccepted {
+                order_id,
+                account_id,
+                symbol_id,
+                client_order_id,
+                side: opposite_side,
+                order_type: OrderType::Stop,
+                qty,
+                limit_price: None,
+                stop_price: Some(stop_price),
+            },
+        ));
+    }
+    if let Some(limit_price) = tp {
+        let order_id = OrderId::new(state.next_order_id);
+        state.next_order_id = state.next_order_id.saturating_add(1);
+        let client_order_id = format!("tp-{order_id}");
+        let order = Order {
+            id: order_id,
+            account_id,
+            symbol_id,
+            client_order_id: client_order_id.clone(),
+            side: opposite_side,
+            order_type: OrderType::Limit,
+            qty,
+            limit_price: Some(limit_price),
+            stop_price: None,
+            state: OrderState::Active,
+            fill_price: None,
+            deal_id: None,
+            reject_code: None,
+            created_ts_micros: ts,
+            time_in_force: TimeInForce::Gtc,
+            expires_at_micros: None,
+            triggered: false,
+            triggered_ts_micros: None,
+            updated_ts_micros: None,
+            sl: None,
+            tp: None,
+            parent_order_id: Some(parent_order_id),
+        };
+        state.orders.insert(order_id, order);
+        if let Some(stored) = state.orders.get(&order_id).cloned() {
+            add_pending_index(state, &stored);
+        }
+        events.push(emit(
+            state,
+            term,
+            ts,
+            causation_id,
+            EventPayload::OrderAccepted {
+                order_id,
+                account_id,
+                symbol_id,
+                client_order_id,
+                side: opposite_side,
+                order_type: OrderType::Limit,
+                qty,
+                limit_price: Some(limit_price),
+                stop_price: None,
+            },
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_existing_protective(
+    state: &mut State,
+    account_id: AccountId,
+    symbol_id: SymbolId,
+    position: Option<&Position>,
+    exclude_order_id: Option<OrderId>,
+    ts: Timestamp,
+    term: u64,
+    causation_id: &str,
+    events: &mut Vec<EventEnvelope>,
+) {
+    let active_orders: Vec<Order> = state
+        .orders
+        .values()
+        .filter(|order| {
+            order.account_id == account_id
+                && order.symbol_id == symbol_id
+                && order.parent_order_id.is_some()
+                && order.state == OrderState::Active
+                && Some(order.id) != exclude_order_id
+        })
+        .cloned()
+        .collect();
+    if active_orders.is_empty() {
+        return;
+    }
+    let Some(position) = position.filter(|pos| !pos.qty.is_zero()) else {
+        for order in active_orders {
+            cancel_order_internal(
+                state,
+                order.id,
+                "position_closed",
+                ts,
+                term,
+                causation_id,
+                events,
+            );
+        }
+        return;
+    };
+    let Some(abs_minor) = position.qty.minor().checked_abs() else {
+        return;
+    };
+    let Ok(target_qty) = Qty::try_new(abs_minor, position.qty.scale()) else {
+        return;
+    };
+    let expected_side = if position.qty.minor() > 0 {
+        Side::Sell
+    } else {
+        Side::Buy
+    };
+    for order in active_orders {
+        if order.side != expected_side {
+            cancel_order_internal(
+                state,
+                order.id,
+                "position_flipped",
+                ts,
+                term,
+                causation_id,
+                events,
+            );
+            continue;
+        }
+        if order.qty != target_qty {
+            if let Some(stored) = state.orders.get_mut(&order.id) {
+                stored.qty = target_qty;
+                stored.updated_ts_micros = Some(ts);
+            }
+            if let Some(updated) = state.orders.get(&order.id).cloned() {
+                events.push(emit(
+                    state,
+                    term,
+                    ts,
+                    causation_id,
+                    EventPayload::OrderModified {
+                        order_id: updated.id,
+                        qty: target_qty,
+                        limit_price: updated.limit_price,
+                        stop_price: updated.stop_price,
+                        time_in_force: updated.time_in_force,
+                        expires_at_micros: updated.expires_at_micros.map(|value| value.as_micros()),
+                        triggered: updated.triggered,
+                    },
+                ));
+            }
+        }
+    }
+}
+
+fn apply_fill_protection_effects(
+    state: &mut State,
+    order_id: OrderId,
+    ts: Timestamp,
+    term: u64,
+    causation_id: &str,
+    events: &mut Vec<EventEnvelope>,
+) {
+    let Some(order) = state.orders.get(&order_id).cloned() else {
+        return;
+    };
+    if order.parent_order_id.is_some() {
+        cancel_oco_siblings(
+            state,
+            order.id,
+            order.parent_order_id,
+            order.account_id,
+            order.symbol_id,
+            "oco_sibling",
+            ts,
+            term,
+            causation_id,
+            events,
+        );
+    }
+    let position = state
+        .accounts
+        .get(&order.account_id)
+        .and_then(|account| account.positions.get(&order.symbol_id))
+        .cloned();
+    if order.parent_order_id.is_none() && (order.sl.is_some() || order.tp.is_some()) {
+        cancel_all_protective(
+            state,
+            order.account_id,
+            order.symbol_id,
+            Some(order.id),
+            "replaced",
+            ts,
+            term,
+            causation_id,
+            events,
+        );
+        if let Some(position) = position.as_ref().filter(|pos| !pos.qty.is_zero()) {
+            create_protective_orders(
+                state,
+                order.account_id,
+                order.symbol_id,
+                order.id,
+                position,
+                order.sl,
+                order.tp,
+                ts,
+                term,
+                causation_id,
+                events,
+            );
+        }
+    } else {
+        sync_existing_protective(
+            state,
+            order.account_id,
+            order.symbol_id,
+            position.as_ref(),
+            Some(order.id),
+            ts,
+            term,
+            causation_id,
+            events,
+        );
+    }
+}
+
+fn mark_order_triggered(state: &mut State, order_id: OrderId, ts: Timestamp) {
+    if let Some(order) = state.orders.get_mut(&order_id) {
+        if !order.triggered {
+            order.triggered = true;
+            order.triggered_ts_micros = Some(ts);
+            order.updated_ts_micros = Some(ts);
+        }
+    }
+}
+
+fn reject_pending_order(
+    state: &mut State,
+    order: &Order,
+    code: ErrorCode,
+    ts: Timestamp,
+    term: u64,
+    causation_id: &str,
+    events: &mut Vec<EventEnvelope>,
+) {
+    remove_pending_index(state, order.id, order.symbol_id, order.expires_at_micros);
+    if let Some(stored) = state.orders.get_mut(&order.id) {
+        stored.state = OrderState::Rejected;
+        stored.reject_code = Some(code);
+        stored.updated_ts_micros = Some(ts);
+    }
+    events.push(emit(
+        state,
+        term,
+        ts,
+        causation_id,
+        EventPayload::OrderRejected {
+            client_order_id: order.client_order_id.clone(),
+            account_id: Some(order.account_id),
+            symbol_id: Some(order.symbol_id),
+            reason_code: code,
+        },
+    ));
+    if order.parent_order_id.is_some() {
+        cancel_oco_siblings(
+            state,
+            order.id,
+            order.parent_order_id,
+            order.account_id,
+            order.symbol_id,
+            "oco_sibling",
+            ts,
+            term,
+            causation_id,
+            events,
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingEval {
+    Pending,
+    Filled,
+    Rejected(ErrorCode),
+}
+
+fn evaluate_pending_order(
+    state: &mut State,
+    order_id: OrderId,
+    ts: Timestamp,
+    term: u64,
+    causation_id: &str,
+    events: &mut Vec<EventEnvelope>,
+) -> PendingEval {
+    let Some(order) = state.orders.get(&order_id).cloned() else {
+        return PendingEval::Pending;
+    };
+    if !matches!(order.state, OrderState::Pending | OrderState::Active) {
+        return PendingEval::Pending;
+    }
+    let Some(spec) = state.symbols.get(&order.symbol_id).cloned() else {
+        return PendingEval::Pending;
+    };
+    let Some(quote) = state.quotes.get(&order.symbol_id).cloned() else {
+        return PendingEval::Pending;
+    };
+    let side_price = side_quote_price(order.side, &quote);
+    let mut fillable = false;
+    let mut requested_price: Option<Price> = None;
+    let mut slippage: Option<Price> = None;
+    match order.order_type {
+        OrderType::Market => {
+            fillable = true;
+        }
+        OrderType::Limit => {
+            if let Some(limit) = order.limit_price {
+                fillable = limit_fillable(order.side, &quote, limit);
+            }
+        }
+        OrderType::Stop => {
+            if let Some(stop) = order.stop_price {
+                if stop_triggered(order.side, &quote, stop) {
+                    mark_order_triggered(state, order_id, ts);
+                    fillable = true;
+                    requested_price = Some(stop);
+                    slippage = Some(adverse_slippage(order.side, stop, side_price));
+                }
+            }
+        }
+        OrderType::StopLimit => {
+            let mut triggered = order.triggered;
+            if let Some(stop) = order.stop_price {
+                if !triggered && stop_triggered(order.side, &quote, stop) {
+                    mark_order_triggered(state, order_id, ts);
+                    triggered = true;
+                }
+                if triggered {
+                    if let Some(limit) = order.limit_price {
+                        if limit_fillable(order.side, &quote, limit) {
+                            fillable = true;
+                            requested_price = Some(stop);
+                            slippage = Some(adverse_slippage(order.side, stop, side_price));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !fillable {
+        return PendingEval::Pending;
+    }
+    let fill_qty = if order.parent_order_id.is_some() {
+        let Some(position) = state
+            .accounts
+            .get(&order.account_id)
+            .and_then(|account| account.positions.get(&order.symbol_id))
+            .cloned()
+        else {
+            cancel_order_internal(
+                state,
+                order.id,
+                "position_closed",
+                ts,
+                term,
+                causation_id,
+                events,
+            );
+            return PendingEval::Pending;
+        };
+        let expected_side = if position.qty.minor() > 0 {
+            Side::Sell
+        } else {
+            Side::Buy
+        };
+        if position.qty.is_zero() || order.side != expected_side {
+            cancel_order_internal(
+                state,
+                order.id,
+                "position_closed",
+                ts,
+                term,
+                causation_id,
+                events,
+            );
+            return PendingEval::Pending;
+        }
+        let Some(pos_abs) = position.qty.minor().checked_abs() else {
+            return PendingEval::Pending;
+        };
+        let qty_minor = order.qty.minor().min(pos_abs);
+        match Qty::try_new(qty_minor, order.qty.scale()) {
+            Ok(qty) => qty,
+            Err(_) => return PendingEval::Pending,
+        }
+    } else {
+        order.qty
+    };
+    let Some(account) = state.accounts.get(&order.account_id).cloned() else {
+        reject_pending_order(
+            state,
+            &order,
+            ErrorCode::AccountNotFound,
+            ts,
+            term,
+            causation_id,
+            events,
+        );
+        return PendingEval::Rejected(ErrorCode::AccountNotFound);
+    };
+    if account.status != AccountStatus::Active {
+        reject_pending_order(
+            state,
+            &order,
+            ErrorCode::AccountInactive,
+            ts,
+            term,
+            causation_id,
+            events,
+        );
+        return PendingEval::Rejected(ErrorCode::AccountInactive);
+    }
+    if order.parent_order_id.is_none() {
+        let Ok(required) = FixedLeverage.required_margin(
+            side_price,
+            order.qty,
+            spec.contract_size,
+            account.leverage,
+            MONEY_SCALE,
+        ) else {
+            reject_pending_order(
+                state,
+                &order,
+                ErrorCode::Internal,
+                ts,
+                term,
+                causation_id,
+                events,
+            );
+            return PendingEval::Rejected(ErrorCode::Internal);
+        };
+        if required > account.free_margin {
+            reject_pending_order(
+                state,
+                &order,
+                ErrorCode::NoMoney,
+                ts,
+                term,
+                causation_id,
+                events,
+            );
+            return PendingEval::Rejected(ErrorCode::NoMoney);
+        }
+    }
+    match execute_fill(
+        state,
+        order.account_id,
+        order.symbol_id,
+        order.side,
+        fill_qty,
+        side_price,
+        Some(order.id),
+        requested_price,
+        slippage,
+        ts,
+        term,
+        causation_id,
+    ) {
+        Ok((deal, fill_events)) => {
+            remove_pending_index(state, order.id, order.symbol_id, order.expires_at_micros);
+            if let Some(stored) = state.orders.get_mut(&order.id) {
+                stored.state = OrderState::Filled;
+                stored.qty = fill_qty;
+                stored.deal_id = Some(deal.id);
+                stored.fill_price = Some(deal.price);
+                stored.updated_ts_micros = Some(ts);
+            }
+            events.extend(fill_events);
+            PendingEval::Filled
+        }
+        Err(code) => {
+            reject_pending_order(state, &order, code, ts, term, causation_id, events);
+            PendingEval::Rejected(code)
+        }
+    }
 }
 
 fn maybe_nbp(
@@ -1194,6 +2274,14 @@ fn close_position_internal(
         deal_id: None,
         reject_code: None,
         created_ts_micros: ts,
+        time_in_force: TimeInForce::Gtc,
+        expires_at_micros: None,
+        triggered: false,
+        triggered_ts_micros: None,
+        updated_ts_micros: None,
+        sl: None,
+        tp: None,
+        parent_order_id: None,
     };
     state.orders.insert(order_id, order);
     let accepted = emit(
@@ -1221,6 +2309,8 @@ fn close_position_internal(
         close_qty,
         fill_price,
         Some(order_id),
+        None,
+        None,
         ts,
         term,
         command_id,
@@ -1236,6 +2326,7 @@ fn close_position_internal(
         order.state = OrderState::Filled;
         order.deal_id = Some(deal.id);
         order.fill_price = Some(deal.price);
+        order.updated_ts_micros = Some(ts);
     }
     let mut events = Vec::with_capacity(1 + fill_events.len());
     events.push(accepted);
@@ -1536,13 +2627,13 @@ fn apply_record_quote(
     else {
         return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
     };
-    if !state.symbols.contains_key(symbol_id) {
+    let Some(spec) = state.symbols.get(symbol_id).cloned() else {
         let event = reject_event(state, term, ts, envelope, ErrorCode::SymbolUnknown);
         return (
             CommandResponse::rejected(ErrorCode::SymbolUnknown),
             vec![event],
         );
-    }
+    };
     let valid = *accepted
         && bid.is_positive()
         && ask.is_positive()
@@ -1589,43 +2680,67 @@ fn apply_record_quote(
         },
     );
     let mut events = vec![event];
-    // Revalue positions in this symbol only.
-    let account_ids: Vec<AccountId> = state
-        .accounts
-        .iter()
-        .filter(|(_, acc)| acc.positions.contains_key(symbol_id))
-        .map(|(id, _)| *id)
-        .collect();
-    if let Some(spec) = state.symbols.get(symbol_id).cloned() {
-        for account_id in account_ids {
-            let leverage = state
-                .accounts
-                .get(&account_id)
-                .map(|a| a.leverage)
-                .unwrap_or(1);
-            if let Some(acc) = state.accounts.get_mut(&account_id) {
-                if let Some(pos) = acc.positions.get_mut(symbol_id) {
-                    refresh_position(pos, &spec, &quote, leverage);
-                }
+    let mut affected: BTreeSet<AccountId> = BTreeSet::new();
+
+    // Trigger watcher: FIFO by OrderId on accepted quotes for open, unfrozen symbols.
+    if spec.calendar.is_open(ts) && !spec.frozen {
+        let order_ids: Vec<OrderId> = state
+            .pending_by_symbol
+            .get(symbol_id)
+            .map(|orders| orders.iter().copied().collect())
+            .unwrap_or_default();
+        for order_id in order_ids {
+            let Some(order) = state.orders.get(&order_id).cloned() else {
+                continue;
+            };
+            let outcome = evaluate_pending_order(
+                state,
+                order_id,
+                ts,
+                term,
+                &envelope.command_id,
+                &mut events,
+            );
+            if matches!(outcome, PendingEval::Filled | PendingEval::Rejected(_)) {
+                affected.insert(order.account_id);
             }
-            state.recompute_account(account_id);
-            evaluate_account_risk(
-                state,
-                account_id,
-                ts,
-                term,
-                &envelope.command_id,
-                &mut events,
-            );
-            evaluate_challenges_for_account(
-                state,
-                account_id,
-                ts,
-                term,
-                &envelope.command_id,
-                &mut events,
-            );
         }
+    }
+
+    for (account_id, account) in &state.accounts {
+        if account.positions.contains_key(symbol_id) {
+            affected.insert(*account_id);
+        }
+    }
+    // Step 6: revalue affected accounts, recompute, evaluate risk and challenges.
+    for account_id in affected {
+        let leverage = state
+            .accounts
+            .get(&account_id)
+            .map(|account| account.leverage)
+            .unwrap_or(1);
+        if let Some(account) = state.accounts.get_mut(&account_id) {
+            if let Some(position) = account.positions.get_mut(symbol_id) {
+                refresh_position(position, &spec, &quote, leverage);
+            }
+        }
+        state.recompute_account(account_id);
+        evaluate_account_risk(
+            state,
+            account_id,
+            ts,
+            term,
+            &envelope.command_id,
+            &mut events,
+        );
+        evaluate_challenges_for_account(
+            state,
+            account_id,
+            ts,
+            term,
+            &envelope.command_id,
+            &mut events,
+        );
     }
     (CommandResponse::accepted(), events)
 }
@@ -1930,6 +3045,614 @@ fn apply_reset_challenge(
     (response, vec![event])
 }
 
+fn apply_place_order_v2(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let Command::PlaceOrderV2 {
+        client_order_id,
+        symbol_id,
+        side,
+        order_type,
+        qty,
+        limit_price,
+        stop_price,
+        sl,
+        tp,
+        time_in_force,
+        expires_at_micros,
+    } = &envelope.payload
+    else {
+        return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
+    };
+    let reject = |state: &mut State, code: ErrorCode| {
+        let event = order_rejected(
+            state,
+            term,
+            ts,
+            envelope,
+            client_order_id,
+            Some(*symbol_id),
+            code,
+        );
+        (CommandResponse::rejected(code), vec![event])
+    };
+    let Some(account_id) = envelope.account_id else {
+        return reject(state, ErrorCode::AccountNotFound);
+    };
+    let Some(account) = state.accounts.get(&account_id).cloned() else {
+        return reject(state, ErrorCode::AccountNotFound);
+    };
+    if account.status != AccountStatus::Active {
+        return reject(state, ErrorCode::AccountInactive);
+    }
+    if state
+        .orders
+        .values()
+        .any(|o| o.account_id == account_id && o.client_order_id == *client_order_id)
+    {
+        return reject(state, ErrorCode::DuplicateOrderId);
+    }
+    let Some(spec) = state.symbols.get(symbol_id).cloned() else {
+        return reject(state, ErrorCode::SymbolUnknown);
+    };
+    if let Err(code) = validate_order_prices(*order_type, *limit_price, *stop_price, &spec) {
+        return reject(state, code);
+    }
+    if !spec.calendar.is_open(ts) {
+        return reject(state, ErrorCode::MarketClosed);
+    }
+    if spec.frozen {
+        return reject(state, ErrorCode::SymbolFrozen);
+    }
+    let Some(quote) = state.quotes.get(symbol_id).cloned() else {
+        return reject(state, ErrorCode::SymbolStale);
+    };
+    if quote.last_update_micros.as_micros() > ts.as_micros()
+        || ts.as_micros() - quote.last_update_micros.as_micros() > STALE_AFTER_MICROS
+    {
+        return reject(state, ErrorCode::SymbolStale);
+    }
+    if qty.minor() <= 0 {
+        return reject(state, ErrorCode::VolumeBelowMin);
+    }
+    if *qty < spec.min_qty {
+        return reject(state, ErrorCode::VolumeBelowMin);
+    }
+    if *qty > spec.max_qty {
+        return reject(state, ErrorCode::VolumeAboveMax);
+    }
+    if qty.scale() != spec.qty_scale || !is_on_step(*qty, spec.qty_step) {
+        return reject(state, ErrorCode::VolumeStep);
+    }
+    let expires = match resolve_expiry(&spec, *time_in_force, *expires_at_micros, ts) {
+        Ok(expires) => expires,
+        Err(code) => return reject(state, code),
+    };
+    if *order_type != OrderType::Market {
+        if let Err(code) =
+            check_stops_level(&spec, *side, *order_type, *limit_price, *stop_price, &quote)
+        {
+            return reject(state, code);
+        }
+    }
+    let reference = reference_price(*limit_price, *stop_price, *side, &quote);
+    if let Err(code) = validate_protective_prices(&spec, *side, *sl, *tp, reference, &quote) {
+        return reject(state, code);
+    }
+    let Ok(margin) = FixedLeverage.required_margin(
+        reference,
+        *qty,
+        spec.contract_size,
+        account.leverage,
+        MONEY_SCALE,
+    ) else {
+        return reject(state, ErrorCode::Internal);
+    };
+    if margin > account.free_margin {
+        return reject(state, ErrorCode::NoMoney);
+    }
+
+    let order_id = OrderId::new(state.next_order_id);
+    state.next_order_id = state.next_order_id.saturating_add(1);
+    let initial_state = if *order_type == OrderType::Market {
+        OrderState::Accepted
+    } else {
+        OrderState::Pending
+    };
+    let order = Order {
+        id: order_id,
+        account_id,
+        symbol_id: *symbol_id,
+        client_order_id: client_order_id.clone(),
+        side: *side,
+        order_type: *order_type,
+        qty: *qty,
+        limit_price: *limit_price,
+        stop_price: *stop_price,
+        state: initial_state,
+        fill_price: None,
+        deal_id: None,
+        reject_code: None,
+        created_ts_micros: ts,
+        time_in_force: *time_in_force,
+        expires_at_micros: expires,
+        triggered: false,
+        triggered_ts_micros: None,
+        updated_ts_micros: None,
+        sl: *sl,
+        tp: *tp,
+        parent_order_id: None,
+    };
+    state.orders.insert(order_id, order);
+    let accepted = emit(
+        state,
+        term,
+        ts,
+        &envelope.command_id,
+        EventPayload::OrderAccepted {
+            order_id,
+            account_id,
+            symbol_id: *symbol_id,
+            client_order_id: client_order_id.clone(),
+            side: *side,
+            order_type: *order_type,
+            qty: *qty,
+            limit_price: *limit_price,
+            stop_price: *stop_price,
+        },
+    );
+    let mut events = vec![accepted];
+
+    if *order_type == OrderType::Market {
+        let fill_price = side_quote_price(*side, &quote);
+        match execute_fill(
+            state,
+            account_id,
+            *symbol_id,
+            *side,
+            *qty,
+            fill_price,
+            Some(order_id),
+            None,
+            None,
+            ts,
+            term,
+            &envelope.command_id,
+        ) {
+            Ok((deal, fill_events)) => {
+                if let Some(stored) = state.orders.get_mut(&order_id) {
+                    stored.state = OrderState::Filled;
+                    stored.deal_id = Some(deal.id);
+                    stored.fill_price = Some(deal.price);
+                    stored.updated_ts_micros = Some(ts);
+                }
+                events.extend(fill_events);
+                maybe_nbp(
+                    state,
+                    account_id,
+                    ts,
+                    term,
+                    &envelope.command_id,
+                    &mut events,
+                );
+                evaluate_challenges_for_account(
+                    state,
+                    account_id,
+                    ts,
+                    term,
+                    &envelope.command_id,
+                    &mut events,
+                );
+                let mut response = CommandResponse::accepted();
+                response.account_id = Some(account_id);
+                response.order_id = Some(order_id);
+                response.deal_id = Some(deal.id);
+                response.fill_price = Some(deal.price);
+                response.filled_qty = Some(*qty);
+                response.realized_pnl = Some(deal.realized_pnl);
+                fill_response_account_fields(state, account_id, &mut response);
+                return (response, events);
+            }
+            Err(code) => {
+                if let Some(stored) = state.orders.get_mut(&order_id) {
+                    stored.state = OrderState::Rejected;
+                    stored.reject_code = Some(code);
+                    stored.updated_ts_micros = Some(ts);
+                }
+                events.push(order_rejected_event_for(
+                    state,
+                    term,
+                    ts,
+                    envelope,
+                    client_order_id,
+                    Some(*symbol_id),
+                    code,
+                ));
+                return (CommandResponse::rejected(code), events);
+            }
+        }
+    }
+
+    let outcome =
+        evaluate_pending_order(state, order_id, ts, term, &envelope.command_id, &mut events);
+    if outcome == PendingEval::Pending {
+        if let Some(stored) = state.orders.get(&order_id).cloned() {
+            add_pending_index(state, &stored);
+        }
+    }
+    if outcome == PendingEval::Filled {
+        maybe_nbp(
+            state,
+            account_id,
+            ts,
+            term,
+            &envelope.command_id,
+            &mut events,
+        );
+        evaluate_challenges_for_account(
+            state,
+            account_id,
+            ts,
+            term,
+            &envelope.command_id,
+            &mut events,
+        );
+    }
+    let mut response = match outcome {
+        PendingEval::Rejected(code) => CommandResponse::rejected(code),
+        _ => CommandResponse::accepted(),
+    };
+    response.account_id = Some(account_id);
+    response.order_id = Some(order_id);
+    if outcome == PendingEval::Filled {
+        populate_fill_response_fields(state, order_id, account_id, &mut response);
+    } else {
+        fill_response_account_fields(state, account_id, &mut response);
+    }
+    (response, events)
+}
+
+fn order_rejected_event_for(
+    state: &mut State,
+    term: u64,
+    ts: Timestamp,
+    envelope: &CommandEnvelope,
+    client_order_id: &str,
+    symbol_id: Option<SymbolId>,
+    code: ErrorCode,
+) -> EventEnvelope {
+    order_rejected(state, term, ts, envelope, client_order_id, symbol_id, code)
+}
+
+fn fill_response_account_fields(
+    state: &State,
+    account_id: AccountId,
+    response: &mut CommandResponse,
+) {
+    if let Some(acc) = state.accounts.get(&account_id) {
+        response.balance = Some(acc.balance);
+        response.equity = Some(acc.equity);
+        response.margin_level_bps = acc.margin_level_bps;
+    }
+}
+
+fn populate_fill_response_fields(
+    state: &State,
+    order_id: OrderId,
+    account_id: AccountId,
+    response: &mut CommandResponse,
+) {
+    if let Some(order) = state.orders.get(&order_id) {
+        response.order_id = Some(order_id);
+        response.fill_price = order.fill_price;
+        response.filled_qty = Some(order.qty);
+        response.deal_id = order.deal_id;
+        if let Some(deal_id) = order.deal_id {
+            if let Some(deal) = state.deals.get(&deal_id) {
+                response.fill_price = Some(deal.price);
+                response.realized_pnl = Some(deal.realized_pnl);
+            }
+        }
+    }
+    fill_response_account_fields(state, account_id, response);
+}
+
+fn apply_modify_order(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let Command::ModifyOrder {
+        order_id,
+        qty,
+        limit_price,
+        stop_price,
+        time_in_force,
+        expires_at_micros,
+    } = &envelope.payload
+    else {
+        return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
+    };
+    apply_modify_order_inner(
+        state,
+        envelope,
+        ts,
+        term,
+        *order_id,
+        *qty,
+        *limit_price,
+        *stop_price,
+        *time_in_force,
+        *expires_at_micros,
+        None,
+        None,
+        false,
+        false,
+    )
+}
+
+fn apply_modify_order_v2(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let Command::ModifyOrderV2 {
+        order_id,
+        qty,
+        limit_price,
+        stop_price,
+        time_in_force,
+        expires_at_micros,
+        sl,
+        tp,
+        clear_sl,
+        clear_tp,
+    } = &envelope.payload
+    else {
+        return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
+    };
+    apply_modify_order_inner(
+        state,
+        envelope,
+        ts,
+        term,
+        *order_id,
+        *qty,
+        *limit_price,
+        *stop_price,
+        *time_in_force,
+        *expires_at_micros,
+        *sl,
+        *tp,
+        *clear_sl,
+        *clear_tp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_modify_order_inner(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+    order_id: OrderId,
+    qty: Option<Qty>,
+    limit_price: Option<Price>,
+    stop_price: Option<Price>,
+    time_in_force: Option<TimeInForce>,
+    expires_at_micros: Option<u64>,
+    sl_update: Option<Price>,
+    tp_update: Option<Price>,
+    clear_sl: bool,
+    clear_tp: bool,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let reject = |state: &mut State, code: ErrorCode| {
+        let event = reject_event(state, term, ts, envelope, code);
+        (CommandResponse::rejected(code), vec![event])
+    };
+    let Some(order) = state.orders.get(&order_id).cloned() else {
+        return reject(state, ErrorCode::OrderNotFound);
+    };
+    if order.account_id != envelope.account_id.unwrap_or_default() {
+        return reject(state, ErrorCode::OrderNotFound);
+    }
+    let Some(account) = state.accounts.get(&order.account_id).cloned() else {
+        return reject(state, ErrorCode::AccountNotFound);
+    };
+    if account.tenant_id != envelope.tenant_id {
+        return reject(state, ErrorCode::TenantMismatch);
+    }
+    if order.state != OrderState::Pending {
+        return reject(state, ErrorCode::OrderNotCancellable);
+    }
+    if qty.is_none()
+        && limit_price.is_none()
+        && stop_price.is_none()
+        && time_in_force.is_none()
+        && expires_at_micros.is_none()
+        && sl_update.is_none()
+        && tp_update.is_none()
+        && !clear_sl
+        && !clear_tp
+    {
+        return reject(state, ErrorCode::InvalidArgument);
+    }
+    if (clear_sl && sl_update.is_some()) || (clear_tp && tp_update.is_some()) {
+        return reject(state, ErrorCode::InvalidArgument);
+    }
+    let Some(spec) = state.symbols.get(&order.symbol_id).cloned() else {
+        return reject(state, ErrorCode::SymbolUnknown);
+    };
+    let Some(quote) = state.quotes.get(&order.symbol_id).cloned() else {
+        return reject(state, ErrorCode::SymbolStale);
+    };
+    if quote.last_update_micros.as_micros() > ts.as_micros()
+        || ts.as_micros() - quote.last_update_micros.as_micros() > STALE_AFTER_MICROS
+    {
+        return reject(state, ErrorCode::SymbolStale);
+    }
+    if let Err(code) = check_freeze_level(state, &order, &quote) {
+        return reject(state, code);
+    }
+    let new_qty = qty.unwrap_or(order.qty);
+    if new_qty.minor() <= 0 {
+        return reject(state, ErrorCode::VolumeBelowMin);
+    }
+    if new_qty < spec.min_qty {
+        return reject(state, ErrorCode::VolumeBelowMin);
+    }
+    if new_qty > spec.max_qty {
+        return reject(state, ErrorCode::VolumeAboveMax);
+    }
+    if new_qty.scale() != spec.qty_scale || !is_on_step(new_qty, spec.qty_step) {
+        return reject(state, ErrorCode::VolumeStep);
+    }
+    if order.triggered && order.order_type == OrderType::StopLimit {
+        if let Some(provided_stop) = stop_price {
+            if Some(provided_stop) != order.stop_price {
+                return reject(state, ErrorCode::InvalidArgument);
+            }
+        }
+    }
+    let new_limit = limit_price.or(order.limit_price);
+    let new_stop = stop_price.or(order.stop_price);
+    if let Err(code) = validate_order_prices(order.order_type, new_limit, new_stop, &spec) {
+        return reject(state, code);
+    }
+    if spec.stops_level_ticks > 0 {
+        let current = side_quote_price(order.side, &quote);
+        let mut references = Vec::new();
+        if let Some(price) = limit_price {
+            references.push(price);
+        }
+        if let Some(price) = stop_price {
+            references.push(price);
+        }
+        for reference in references {
+            if price_too_close(reference, current, &spec) {
+                return reject(state, ErrorCode::OrderTooClose);
+            }
+        }
+    }
+    let (new_tif, new_expiry) = if time_in_force.is_some() || expires_at_micros.is_some() {
+        let tif = time_in_force.unwrap_or(order.time_in_force);
+        let expiry = if tif == TimeInForce::Gtd
+            && expires_at_micros.is_none()
+            && order.time_in_force == TimeInForce::Gtd
+        {
+            match order.expires_at_micros {
+                Some(existing) if existing.as_micros() > ts.as_micros() => Some(existing),
+                _ => return reject(state, ErrorCode::InvalidArgument),
+            }
+        } else {
+            match resolve_expiry(&spec, tif, expires_at_micros, ts) {
+                Ok(expiry) => expiry,
+                Err(code) => return reject(state, code),
+            }
+        };
+        (tif, expiry)
+    } else {
+        (order.time_in_force, order.expires_at_micros)
+    };
+    let reference = reference_price(new_limit, new_stop, order.side, &quote);
+    let new_sl = if clear_sl {
+        None
+    } else {
+        sl_update.or(order.sl)
+    };
+    let new_tp = if clear_tp {
+        None
+    } else {
+        tp_update.or(order.tp)
+    };
+    if let Err(code) =
+        validate_protective_prices(&spec, order.side, new_sl, new_tp, reference, &quote)
+    {
+        return reject(state, code);
+    }
+    let Ok(margin) = FixedLeverage.required_margin(
+        reference,
+        new_qty,
+        spec.contract_size,
+        account.leverage,
+        MONEY_SCALE,
+    ) else {
+        return reject(state, ErrorCode::Internal);
+    };
+    if margin > account.free_margin {
+        return reject(state, ErrorCode::NoMoney);
+    }
+    remove_pending_index(state, order.id, order.symbol_id, order.expires_at_micros);
+    if let Some(stored) = state.orders.get_mut(&order_id) {
+        stored.qty = new_qty;
+        stored.limit_price = new_limit;
+        stored.stop_price = new_stop;
+        stored.time_in_force = new_tif;
+        stored.expires_at_micros = new_expiry;
+        stored.updated_ts_micros = Some(ts);
+        stored.sl = new_sl;
+        stored.tp = new_tp;
+    }
+    let modified_event = emit(
+        state,
+        term,
+        ts,
+        &envelope.command_id,
+        EventPayload::OrderModified {
+            order_id,
+            qty: new_qty,
+            limit_price: new_limit,
+            stop_price: new_stop,
+            time_in_force: new_tif,
+            expires_at_micros: new_expiry.map(|value| value.as_micros()),
+            triggered: order.triggered,
+        },
+    );
+    let mut events = vec![modified_event];
+    let outcome =
+        evaluate_pending_order(state, order_id, ts, term, &envelope.command_id, &mut events);
+    if outcome == PendingEval::Pending {
+        if let Some(stored) = state.orders.get(&order_id).cloned() {
+            add_pending_index(state, &stored);
+        }
+    }
+    if outcome == PendingEval::Filled {
+        maybe_nbp(
+            state,
+            order.account_id,
+            ts,
+            term,
+            &envelope.command_id,
+            &mut events,
+        );
+        evaluate_challenges_for_account(
+            state,
+            order.account_id,
+            ts,
+            term,
+            &envelope.command_id,
+            &mut events,
+        );
+    }
+    let mut response = match outcome {
+        PendingEval::Rejected(code) => CommandResponse::rejected(code),
+        _ => CommandResponse::accepted(),
+    };
+    response.account_id = Some(order.account_id);
+    response.order_id = Some(order_id);
+    if outcome == PendingEval::Filled {
+        populate_fill_response_fields(state, order_id, order.account_id, &mut response);
+    } else {
+        fill_response_account_fields(state, order.account_id, &mut response);
+    }
+    (response, events)
+}
+
 fn apply_cancel_order(
     state: &mut State,
     envelope: &CommandEnvelope,
@@ -1939,29 +3662,39 @@ fn apply_cancel_order(
     let Command::CancelOrder { order_id } = &envelope.payload else {
         return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
     };
+    let reject = |state: &mut State, code: ErrorCode| {
+        let event = reject_event(state, term, ts, envelope, code);
+        (CommandResponse::rejected(code), vec![event])
+    };
     let Some(order) = state.orders.get(order_id).cloned() else {
-        let event = reject_event(state, term, ts, envelope, ErrorCode::OrderNotFound);
-        return (
-            CommandResponse::rejected(ErrorCode::OrderNotFound),
-            vec![event],
-        );
+        return reject(state, ErrorCode::OrderNotFound);
     };
     if order.account_id != envelope.account_id.unwrap_or_default() {
-        let event = reject_event(state, term, ts, envelope, ErrorCode::OrderNotFound);
-        return (
-            CommandResponse::rejected(ErrorCode::OrderNotFound),
-            vec![event],
-        );
+        return reject(state, ErrorCode::OrderNotFound);
     }
-    if order.state != OrderState::Accepted {
-        let event = reject_event(state, term, ts, envelope, ErrorCode::OrderNotCancellable);
-        return (
-            CommandResponse::rejected(ErrorCode::OrderNotCancellable),
-            vec![event],
-        );
+    let Some(account) = state.accounts.get(&order.account_id) else {
+        return reject(state, ErrorCode::AccountNotFound);
+    };
+    if account.tenant_id != envelope.tenant_id {
+        return reject(state, ErrorCode::TenantMismatch);
     }
-    if let Some(o) = state.orders.get_mut(order_id) {
-        o.state = OrderState::Cancelled;
+    if !matches!(
+        order.state,
+        OrderState::Pending | OrderState::Active | OrderState::Accepted
+    ) {
+        return reject(state, ErrorCode::OrderNotCancellable);
+    }
+    if matches!(order.state, OrderState::Pending | OrderState::Active) {
+        if let Some(quote) = state.quotes.get(&order.symbol_id).cloned() {
+            if let Err(code) = check_freeze_level(state, &order, &quote) {
+                return reject(state, code);
+            }
+        }
+        remove_pending_index(state, order.id, order.symbol_id, order.expires_at_micros);
+    }
+    if let Some(stored) = state.orders.get_mut(order_id) {
+        stored.state = OrderState::Cancelled;
+        stored.updated_ts_micros = Some(ts);
     }
     let event = emit(
         state,
@@ -1973,9 +3706,25 @@ fn apply_cancel_order(
             reason: "cancelled".into(),
         },
     );
+    let mut events = vec![event];
+    if order.parent_order_id.is_some() {
+        cancel_oco_siblings(
+            state,
+            order.id,
+            order.parent_order_id,
+            order.account_id,
+            order.symbol_id,
+            "oco_sibling",
+            ts,
+            term,
+            &envelope.command_id,
+            &mut events,
+        );
+    }
     let mut response = CommandResponse::accepted();
+    response.account_id = Some(order.account_id);
     response.order_id = Some(*order_id);
-    (response, vec![event])
+    (response, events)
 }
 
 /// Apply one command to state. Pure: all inputs are explicit; no I/O, clock, or RNG.
@@ -2027,13 +3776,18 @@ pub fn apply_command(
             };
         }
     }
-    let (response, events) = match &envelope.payload {
+    let mut events = Vec::new();
+    sweep_expired(state, ts, term, &envelope.command_id, &mut events);
+    let (response, mut command_events) = match &envelope.payload {
         Command::OpenAccount { .. } => apply_open_account(state, envelope, ts, term),
         Command::Deposit { .. } => apply_deposit(state, envelope, ts, term),
         Command::Withdraw { .. } => apply_withdraw(state, envelope, ts, term),
         Command::AdjustBalance { .. } => apply_adjust(state, envelope, ts, term),
         Command::SetLeverage { .. } => apply_set_leverage(state, envelope, ts, term),
         Command::PlaceOrder { .. } => apply_place_order(state, envelope, ts, term),
+        Command::PlaceOrderV2 { .. } => apply_place_order_v2(state, envelope, ts, term),
+        Command::ModifyOrder { .. } => apply_modify_order(state, envelope, ts, term),
+        Command::ModifyOrderV2 { .. } => apply_modify_order_v2(state, envelope, ts, term),
         Command::CancelOrder { .. } => apply_cancel_order(state, envelope, ts, term),
         Command::ClosePosition { .. } => apply_close_position(state, envelope, ts, term),
         Command::FreezeSymbol { .. } => apply_freeze_symbol(state, envelope, ts, term),
@@ -2041,6 +3795,8 @@ pub fn apply_command(
         Command::ResetChallenge { .. } => apply_reset_challenge(state, envelope, ts, term),
         Command::RecordQuote { .. } => apply_record_quote(state, envelope, ts, term),
     };
+    events.append(&mut command_events);
+    cancel_pending_for_inactive_accounts(state, ts, term, &envelope.command_id, &mut events);
     if mutating {
         state.idempotency.insert(
             envelope.idempotency_key.clone(),

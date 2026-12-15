@@ -12,19 +12,21 @@ use openraft::error::{ClientWriteError, RaftError};
 use openraft::{BasicNode, Raft};
 use relia_api::{
     AccountView, ApiError, Backend, ChallengeRulesRequest, ChallengeView, ClosePositionRequest,
-    DepositRequest, LoginRequest, LoginResponse, OrderResult, OrderView, PlaceOrderRequest,
-    PositionView, QuoteView, Session, StartChallengeRequest, SymbolView, WithdrawRequest,
+    DepositRequest, LoginRequest, LoginResponse, ModifyOrderRequest, OrderResult, OrderView,
+    PlaceOrderRequest, PositionView, QuoteView, Session, StartChallengeRequest, SymbolView,
+    WithdrawRequest,
 };
 use relia_core::{
     Challenge, ChallengePhase, ChallengeRules, Clock, Command, CommandEnvelope, CommandResponse,
-    OrderState, OrderType, RuleCode, Side, State, SymbolSpec, COMMAND_VERSION, STALE_AFTER_MICROS,
+    OrderState, OrderType, RuleCode, Side, State, SymbolSpec, TimeInForce, COMMAND_VERSION,
+    STALE_AFTER_MICROS,
 };
 use relia_store::{
     ApplyObserver, CoreStateMachine, LogCommand, ReliaRaftConfig, WalLogStore, SINGLE_VOTER_NODE_ID,
 };
 use relia_types::{
-    AccountId, ChallengeId, ErrorCode, GroupId, Money, Price, Qty, ShardId, SymbolId, TenantId,
-    Timestamp,
+    AccountId, ChallengeId, ErrorCode, GroupId, Money, OrderId, Price, Qty, ShardId, SymbolId,
+    TenantId, Timestamp,
 };
 use sha2::{Digest, Sha256};
 
@@ -498,7 +500,7 @@ impl NodeService {
     }
 }
 
-fn symbol_view(spec: &SymbolSpec) -> SymbolView {
+fn symbol_view(spec: &SymbolSpec, now: Timestamp) -> SymbolView {
     SymbolView {
         symbol_id: spec.symbol_id.get(),
         symbol: spec.symbol.clone(),
@@ -510,11 +512,14 @@ fn symbol_view(spec: &SymbolSpec) -> SymbolView {
         max_qty: spec.max_qty.to_string(),
         qty_step: spec.qty_step.to_string(),
         contract_size: spec.contract_size,
-        session_status: if spec.trading_open {
+        session_status: if spec.calendar.is_open(now) {
             "open".into()
         } else {
             "closed".into()
         },
+        next_session_close_micros: spec.calendar.next_close(now).map(|ts| ts.as_micros()),
+        stops_level_ticks: spec.stops_level_ticks,
+        freeze_level_ticks: spec.freeze_level_ticks,
         frozen: spec.frozen,
     }
 }
@@ -549,6 +554,7 @@ fn position_view(state: &State, pos: &relia_core::Position) -> PositionView {
         .checked_abs()
         .and_then(|minor| Qty::try_new(minor, pos.qty.scale()).ok())
         .unwrap_or(pos.qty);
+    let (stop_loss, take_profit) = protective_levels(state, pos.account_id, pos.symbol_id);
     PositionView {
         symbol_id: pos.symbol_id.get(),
         symbol,
@@ -558,7 +564,37 @@ fn position_view(state: &State, pos: &relia_core::Position) -> PositionView {
         mark_price: pos.last_price.to_string(),
         unrealized_pnl: pos.unrealized_pnl.to_string(),
         required_margin: pos.required_margin.to_string(),
+        stop_loss,
+        take_profit,
     }
+}
+
+fn protective_levels(
+    state: &State,
+    account_id: AccountId,
+    symbol_id: SymbolId,
+) -> (Option<String>, Option<String>) {
+    let mut stop_loss = None;
+    let mut take_profit = None;
+    for order in state.orders.values() {
+        if order.account_id != account_id
+            || order.symbol_id != symbol_id
+            || order.parent_order_id.is_none()
+            || order.state != OrderState::Active
+        {
+            continue;
+        }
+        match order.order_type {
+            OrderType::Stop if stop_loss.is_none() => {
+                stop_loss = order.stop_price.map(|price| price.to_string());
+            }
+            OrderType::Limit if take_profit.is_none() => {
+                take_profit = order.limit_price.map(|price| price.to_string());
+            }
+            _ => {}
+        }
+    }
+    (stop_loss, take_profit)
 }
 
 fn order_state_str(order: &relia_core::Order) -> &'static str {
@@ -569,6 +605,16 @@ fn order_state_str(order: &relia_core::Order) -> &'static str {
         OrderState::Rejected => "rejected",
         OrderState::Cancelled => "cancelled",
         OrderState::Expired => "expired",
+        OrderState::Pending => "pending",
+        OrderState::Active => "active",
+    }
+}
+
+fn time_in_force_str(time_in_force: TimeInForce) -> &'static str {
+    match time_in_force {
+        TimeInForce::Gtc => "gtc",
+        TimeInForce::Day => "day",
+        TimeInForce::Gtd => "gtd",
     }
 }
 
@@ -587,10 +633,9 @@ fn order_view(state: &State, order: &relia_core::Order) -> OrderView {
         .get(&order.symbol_id)
         .map(|s| s.symbol.clone())
         .unwrap_or_else(|| format!("SYM{}", order.symbol_id.get()));
-    let realized = order
-        .deal_id
-        .and_then(|id| state.deals.get(&id))
-        .map(|deal| deal.realized_pnl.to_string());
+    let deal = order.deal_id.and_then(|id| state.deals.get(&id));
+    let realized = deal.map(|deal| deal.realized_pnl.to_string());
+    let slippage = deal.and_then(|deal| deal.slippage).map(|p| p.to_string());
     OrderView {
         order_id: order.id.get(),
         client_order_id: order.client_order_id.clone(),
@@ -605,7 +650,18 @@ fn order_view(state: &State, order: &relia_core::Order) -> OrderView {
         order_type: order_type_str(order.order_type).into(),
         qty: order.qty.to_string(),
         state: order_state_str(order).into(),
+        limit_price: order.limit_price.map(|p| p.to_string()),
+        stop_price: order.stop_price.map(|p| p.to_string()),
+        time_in_force: time_in_force_str(order.time_in_force).into(),
+        expires_at_micros: order.expires_at_micros.map(|ts| ts.as_micros()),
+        triggered: order.triggered,
+        triggered_ts_micros: order.triggered_ts_micros.map(|ts| ts.as_micros()),
+        updated_ts_micros: order.updated_ts_micros.map(|ts| ts.as_micros()),
         fill_price: order.fill_price.map(|p| p.to_string()),
+        slippage,
+        sl: order.sl.map(|p| p.to_string()),
+        tp: order.tp.map(|p| p.to_string()),
+        parent_order_id: order.parent_order_id.map(|id| id.get()),
         deal_id: order.deal_id.map(|id| id.get()),
         reject_code: order.reject_code.map(|c| c.as_str().to_string()),
         realized_pnl: realized,
@@ -671,6 +727,48 @@ fn parse_order_type(value: &str) -> Result<OrderType, ApiError> {
             ErrorCode::InvalidArgument,
             "Order type is not recognized.",
         )),
+    }
+}
+
+fn parse_time_in_force(value: Option<&str>) -> Result<TimeInForce, ApiError> {
+    match value.unwrap_or("gtc").trim().to_ascii_lowercase().as_str() {
+        "gtc" => Ok(TimeInForce::Gtc),
+        "day" => Ok(TimeInForce::Day),
+        "gtd" => Ok(TimeInForce::Gtd),
+        _ => Err(ApiError::new(
+            ErrorCode::InvalidArgument,
+            "Time in force must be gtc, day, or gtd.",
+        )),
+    }
+}
+
+fn parse_optional_price(value: Option<&str>, scale: u8) -> Result<Option<Price>, ApiError> {
+    match value {
+        None => Ok(None),
+        Some(raw) => Price::parse(raw.trim(), scale).map(Some).map_err(|_| {
+            ApiError::new(
+                ErrorCode::InvalidArgument,
+                "Price must be a decimal number at the symbol price scale.",
+            )
+        }),
+    }
+}
+
+fn parse_optional_price_update(
+    value: Option<&str>,
+    scale: u8,
+) -> Result<(Option<Price>, bool), ApiError> {
+    match value {
+        None => Ok((None, false)),
+        Some(raw) if raw.trim().is_empty() => Ok((None, true)),
+        Some(raw) => Price::parse(raw.trim(), scale)
+            .map(|price| (Some(price), false))
+            .map_err(|_| {
+                ApiError::new(
+                    ErrorCode::InvalidArgument,
+                    "Price must be a decimal number at the symbol price scale.",
+                )
+            }),
     }
 }
 
@@ -853,7 +951,12 @@ impl Backend for NodeService {
 
     async fn list_symbols(&self) -> Vec<SymbolView> {
         let state = self.state_snapshot();
-        state.symbols.values().map(symbol_view).collect()
+        let now = self.clock.now_micros();
+        state
+            .symbols
+            .values()
+            .map(|spec| symbol_view(spec, now))
+            .collect()
     }
 
     async fn get_account(
@@ -972,6 +1075,11 @@ impl Backend for NodeService {
             .cloned()
             .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
         let qty = parse_decimal_amount(&request.qty, spec.qty_scale)?;
+        let limit_price = parse_optional_price(request.limit_price.as_deref(), spec.price_scale)?;
+        let stop_price = parse_optional_price(request.stop_price.as_deref(), spec.price_scale)?;
+        let time_in_force = parse_time_in_force(request.time_in_force.as_deref())?;
+        let sl = parse_optional_price(request.sl.as_deref(), spec.price_scale)?;
+        let tp = parse_optional_price(request.tp.as_deref(), spec.price_scale)?;
         let mut hasher = Sha256::new();
         hasher.update(idempotency_key.as_bytes());
         let client_order_id = format!("web-{}", hex_string(&hasher.finalize()[..6]));
@@ -979,16 +1087,18 @@ impl Backend for NodeService {
             session.tenant_id,
             Some(account_id),
             idempotency_key,
-            Command::PlaceOrder {
+            Command::PlaceOrderV2 {
                 client_order_id,
                 symbol_id,
                 side,
                 order_type,
                 qty,
-                limit_price: None,
-                stop_price: None,
-                sl: None,
-                tp: None,
+                limit_price,
+                stop_price,
+                sl,
+                tp,
+                time_in_force,
+                expires_at_micros: request.expires_at_micros,
             },
             now,
         );
@@ -1002,6 +1112,115 @@ impl Backend for NodeService {
         let response_account = response.account_id.unwrap_or(account_id);
         let state = self.state_snapshot();
         outcome_order_result(&state, response_account, order_id.get())
+    }
+
+    async fn modify_order(
+        &self,
+        session: &Session,
+        order_id: OrderId,
+        request: ModifyOrderRequest,
+        idempotency_key: &str,
+    ) -> Result<OrderResult, ApiError> {
+        if idempotency_key.trim().is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidArgument,
+                "Idempotency-Key header is required.",
+            ));
+        }
+        let state = self.state_snapshot();
+        let order = state
+            .orders
+            .get(&order_id)
+            .cloned()
+            .ok_or_else(|| ApiError::from_code(ErrorCode::OrderNotFound))?;
+        self.account_for_session(&state, session, order.account_id)?;
+        let spec = state
+            .symbols
+            .get(&order.symbol_id)
+            .cloned()
+            .ok_or_else(|| ApiError::from_code(ErrorCode::SymbolUnknown))?;
+        let qty = match request.qty.as_deref() {
+            Some(raw) => Some(parse_decimal_amount(raw, spec.qty_scale)?),
+            None => None,
+        };
+        let limit_price = parse_optional_price(request.limit_price.as_deref(), spec.price_scale)?;
+        let stop_price = parse_optional_price(request.stop_price.as_deref(), spec.price_scale)?;
+        let time_in_force = match request.time_in_force.as_deref() {
+            Some(raw) => Some(parse_time_in_force(Some(raw))?),
+            None => None,
+        };
+        let (sl, clear_sl) = parse_optional_price_update(request.sl.as_deref(), spec.price_scale)?;
+        let (tp, clear_tp) = parse_optional_price_update(request.tp.as_deref(), spec.price_scale)?;
+        let now = self.clock.now_micros().as_micros();
+        let account_id = order.account_id;
+        let envelope = self.next_command(
+            session.tenant_id,
+            Some(account_id),
+            idempotency_key,
+            Command::ModifyOrderV2 {
+                order_id,
+                qty,
+                limit_price,
+                stop_price,
+                time_in_force,
+                expires_at_micros: request.expires_at_micros,
+                sl,
+                tp,
+                clear_sl,
+                clear_tp,
+            },
+            now,
+        );
+        let response = self.submit_command(&envelope, now).await?;
+        if let Some(code) = response.code {
+            return Err(ApiError::from_code(code));
+        }
+        let state = self.state_snapshot();
+        outcome_order_result(
+            &state,
+            response.account_id.unwrap_or(account_id),
+            order_id.get(),
+        )
+    }
+
+    async fn cancel_order(
+        &self,
+        session: &Session,
+        order_id: OrderId,
+        idempotency_key: &str,
+    ) -> Result<OrderResult, ApiError> {
+        if idempotency_key.trim().is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidArgument,
+                "Idempotency-Key header is required.",
+            ));
+        }
+        let state = self.state_snapshot();
+        let order = state
+            .orders
+            .get(&order_id)
+            .cloned()
+            .ok_or_else(|| ApiError::from_code(ErrorCode::OrderNotFound))?;
+        self.account_for_session(&state, session, order.account_id)?;
+        let now = self.clock.now_micros().as_micros();
+        let account_id = order.account_id;
+        let envelope = self.next_command(
+            session.tenant_id,
+            Some(account_id),
+            idempotency_key,
+            Command::CancelOrder { order_id },
+            now,
+        );
+        let response = self.submit_command(&envelope, now).await?;
+        if let Some(code) = response.code {
+            return Err(ApiError::from_code(code));
+        }
+        let state = self.state_snapshot();
+        outcome_order_result(
+            &state,
+            response.account_id.unwrap_or(account_id),
+            order_id.get(),
+        )
     }
 
     async fn close_position(

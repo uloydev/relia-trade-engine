@@ -22,6 +22,13 @@ pub struct NodeMetrics {
     pub raft_last_applied: AtomicU64,
     pub positions_open: AtomicU64,
     pub orders_open: AtomicU64,
+    pub pending_orders: AtomicU64,
+    pub orders_triggered: AtomicU64,
+    pub orders_expired: AtomicU64,
+    pub orders_modified: AtomicU64,
+    pub orders_cancelled: AtomicU64,
+    pub protective_orders: AtomicU64,
+    pub oco_cancelled: AtomicU64,
     rejections: Mutex<BTreeMap<String, u64>>,
 }
 
@@ -70,6 +77,48 @@ impl NodeMetrics {
             out,
             "engine_orders_open {}",
             self.orders_open.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE engine_pending_orders gauge");
+        let _ = writeln!(
+            out,
+            "engine_pending_orders {}",
+            self.pending_orders.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE engine_orders_triggered_total counter");
+        let _ = writeln!(
+            out,
+            "engine_orders_triggered_total {}",
+            self.orders_triggered.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE engine_orders_expired_total counter");
+        let _ = writeln!(
+            out,
+            "engine_orders_expired_total {}",
+            self.orders_expired.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE engine_orders_modified_total counter");
+        let _ = writeln!(
+            out,
+            "engine_orders_modified_total {}",
+            self.orders_modified.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE engine_orders_cancelled_total counter");
+        let _ = writeln!(
+            out,
+            "engine_orders_cancelled_total {}",
+            self.orders_cancelled.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE engine_protective_orders gauge");
+        let _ = writeln!(
+            out,
+            "engine_protective_orders {}",
+            self.protective_orders.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE engine_oco_cancelled_total counter");
+        let _ = writeln!(
+            out,
+            "engine_oco_cancelled_total {}",
+            self.oco_cancelled.load(Ordering::Relaxed)
         );
         let _ = writeln!(out, "# TYPE wal_entries gauge");
         let _ = writeln!(
@@ -127,6 +176,27 @@ impl ApplyObserver for NodeMetrics {
                 EventPayload::NbpWriteOff { .. } => {
                     self.nbp_writeoffs.fetch_add(1, Ordering::Relaxed);
                 }
+                EventPayload::OrderExpired { .. } => {
+                    self.orders_expired.fetch_add(1, Ordering::Relaxed);
+                }
+                EventPayload::OrderModified { .. } => {
+                    self.orders_modified.fetch_add(1, Ordering::Relaxed);
+                }
+                EventPayload::OrderCancelled { reason, .. } => {
+                    self.orders_cancelled.fetch_add(1, Ordering::Relaxed);
+                    if reason == "oco_sibling" {
+                        self.oco_cancelled.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                EventPayload::OrderFilled { order_id, .. }
+                    if state
+                        .orders
+                        .get(order_id)
+                        .map(|order| order.triggered)
+                        .unwrap_or(false) =>
+                {
+                    self.orders_triggered.fetch_add(1, Ordering::Relaxed);
+                }
                 _ => {}
             }
         }
@@ -143,10 +213,26 @@ pub(crate) fn refresh_gauges(metrics: &NodeMetrics, state: &State) {
         .values()
         .filter(|o| matches!(o.state, OrderState::Accepted | OrderState::PartiallyFilled))
         .count();
+    let pending = state
+        .orders
+        .values()
+        .filter(|o| o.state == OrderState::Pending)
+        .count();
+    let protective = state
+        .orders
+        .values()
+        .filter(|o| o.state == OrderState::Active && o.parent_order_id.is_some())
+        .count();
     metrics
         .positions_open
         .store(positions as u64, Ordering::Relaxed);
     metrics
         .orders_open
         .store(orders_open as u64, Ordering::Relaxed);
+    metrics
+        .pending_orders
+        .store(pending as u64, Ordering::Relaxed);
+    metrics
+        .protective_orders
+        .store(protective as u64, Ordering::Relaxed);
 }

@@ -10,8 +10,17 @@ use openraft::{
     BasicNode, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, OptionalSend, Snapshot,
     SnapshotMeta, StorageError, StoredMembership,
 };
-use relia_core::{apply_command, CommandEnvelope, CommandResponse, EventEnvelope, State};
-use relia_types::Timestamp;
+use std::collections::BTreeMap;
+
+use relia_core::{
+    apply_command, Account, Challenge, CommandEnvelope, CommandResponse, Deal, EventEnvelope,
+    IdempotencyRecord, LedgerTransaction, Order, OrderState, OrderType, QuoteState, RiskConfig,
+    Side, State, SymbolSpec, TimeInForce, TradingCalendar, CORE_SCHEMA_VERSION,
+};
+use relia_types::{
+    AccountId, ChallengeId, DealId, ErrorCode, Money, OrderId, Price, Qty, Seq, ShardId, SymbolId,
+    Timestamp,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
@@ -83,6 +92,314 @@ struct CoreStateData {
     state: State,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SymbolSpecV1 {
+    symbol_id: SymbolId,
+    symbol: String,
+    display_name: String,
+    price_scale: u8,
+    tick_size: Price,
+    qty_scale: u8,
+    min_qty: Qty,
+    max_qty: Qty,
+    qty_step: Qty,
+    contract_size: i64,
+    profit_currency: String,
+    margin_currency: String,
+    trading_open: bool,
+    frozen: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OrderV1 {
+    id: OrderId,
+    account_id: AccountId,
+    symbol_id: SymbolId,
+    client_order_id: String,
+    side: Side,
+    order_type: OrderType,
+    qty: Qty,
+    limit_price: Option<Price>,
+    stop_price: Option<Price>,
+    state: OrderState,
+    fill_price: Option<Price>,
+    deal_id: Option<DealId>,
+    reject_code: Option<ErrorCode>,
+    created_ts_micros: Timestamp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DealV1 {
+    id: DealId,
+    order_id: Option<OrderId>,
+    account_id: AccountId,
+    symbol_id: SymbolId,
+    side: Side,
+    qty: Qty,
+    price: Price,
+    commission: Money,
+    realized_pnl: Money,
+    ts_micros: Timestamp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StateV1 {
+    schema_version: u32,
+    shard_id: ShardId,
+    last_seq: Seq,
+    next_account_id: u64,
+    next_order_id: u64,
+    next_deal_id: u64,
+    next_ledger_id: u64,
+    next_challenge_id: u64,
+    accounts: BTreeMap<AccountId, Account>,
+    symbols: BTreeMap<SymbolId, SymbolSpecV1>,
+    quotes: BTreeMap<SymbolId, QuoteState>,
+    orders: BTreeMap<OrderId, OrderV1>,
+    deals: BTreeMap<DealId, DealV1>,
+    ledger: Vec<LedgerTransaction>,
+    idempotency: BTreeMap<String, IdempotencyRecord>,
+    challenges: BTreeMap<ChallengeId, Challenge>,
+    risk: RiskConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CoreStateDataV1 {
+    last_applied: Option<LogId<u64>>,
+    last_membership: StoredMembership<u64, BasicNode>,
+    state: StateV1,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OrderV2 {
+    id: OrderId,
+    account_id: AccountId,
+    symbol_id: SymbolId,
+    client_order_id: String,
+    side: Side,
+    order_type: OrderType,
+    qty: Qty,
+    limit_price: Option<Price>,
+    stop_price: Option<Price>,
+    state: OrderState,
+    fill_price: Option<Price>,
+    deal_id: Option<DealId>,
+    reject_code: Option<ErrorCode>,
+    created_ts_micros: Timestamp,
+    time_in_force: TimeInForce,
+    expires_at_micros: Option<Timestamp>,
+    triggered: bool,
+    triggered_ts_micros: Option<Timestamp>,
+    updated_ts_micros: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StateV2 {
+    schema_version: u32,
+    shard_id: ShardId,
+    last_seq: Seq,
+    next_account_id: u64,
+    next_order_id: u64,
+    next_deal_id: u64,
+    next_ledger_id: u64,
+    next_challenge_id: u64,
+    accounts: BTreeMap<AccountId, Account>,
+    symbols: BTreeMap<SymbolId, SymbolSpec>,
+    quotes: BTreeMap<SymbolId, QuoteState>,
+    orders: BTreeMap<OrderId, OrderV2>,
+    deals: BTreeMap<DealId, Deal>,
+    ledger: Vec<LedgerTransaction>,
+    idempotency: BTreeMap<String, IdempotencyRecord>,
+    challenges: BTreeMap<ChallengeId, Challenge>,
+    risk: RiskConfig,
+    pending_by_symbol: BTreeMap<SymbolId, std::collections::BTreeSet<OrderId>>,
+    expiry_schedule: BTreeMap<Timestamp, std::collections::BTreeSet<OrderId>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CoreStateDataV2 {
+    last_applied: Option<LogId<u64>>,
+    last_membership: StoredMembership<u64, BasicNode>,
+    state: StateV2,
+}
+
+impl StateV2 {
+    fn upcast(self) -> State {
+        let orders = self
+            .orders
+            .into_iter()
+            .map(|(id, order)| {
+                (
+                    id,
+                    Order {
+                        id: order.id,
+                        account_id: order.account_id,
+                        symbol_id: order.symbol_id,
+                        client_order_id: order.client_order_id,
+                        side: order.side,
+                        order_type: order.order_type,
+                        qty: order.qty,
+                        limit_price: order.limit_price,
+                        stop_price: order.stop_price,
+                        state: order.state,
+                        fill_price: order.fill_price,
+                        deal_id: order.deal_id,
+                        reject_code: order.reject_code,
+                        created_ts_micros: order.created_ts_micros,
+                        time_in_force: order.time_in_force,
+                        expires_at_micros: order.expires_at_micros,
+                        triggered: order.triggered,
+                        triggered_ts_micros: order.triggered_ts_micros,
+                        updated_ts_micros: order.updated_ts_micros,
+                        sl: None,
+                        tp: None,
+                        parent_order_id: None,
+                    },
+                )
+            })
+            .collect();
+        let mut state = State {
+            schema_version: CORE_SCHEMA_VERSION,
+            shard_id: self.shard_id,
+            last_seq: self.last_seq,
+            next_account_id: self.next_account_id,
+            next_order_id: self.next_order_id,
+            next_deal_id: self.next_deal_id,
+            next_ledger_id: self.next_ledger_id,
+            next_challenge_id: self.next_challenge_id,
+            accounts: self.accounts,
+            symbols: self.symbols,
+            quotes: self.quotes,
+            orders,
+            deals: self.deals,
+            ledger: self.ledger,
+            idempotency: self.idempotency,
+            challenges: self.challenges,
+            risk: self.risk,
+            pending_by_symbol: self.pending_by_symbol,
+            expiry_schedule: self.expiry_schedule,
+        };
+        state.rebuild_pending_indexes();
+        state
+    }
+}
+
+impl StateV1 {
+    fn upcast(self) -> State {
+        let symbols = self
+            .symbols
+            .into_iter()
+            .map(|(id, spec)| {
+                let calendar = if spec.trading_open {
+                    TradingCalendar::daily_utc_247()
+                } else {
+                    TradingCalendar::closed_utc()
+                };
+                (
+                    id,
+                    SymbolSpec {
+                        symbol_id: spec.symbol_id,
+                        symbol: spec.symbol,
+                        display_name: spec.display_name,
+                        price_scale: spec.price_scale,
+                        tick_size: spec.tick_size,
+                        qty_scale: spec.qty_scale,
+                        min_qty: spec.min_qty,
+                        max_qty: spec.max_qty,
+                        qty_step: spec.qty_step,
+                        contract_size: spec.contract_size,
+                        profit_currency: spec.profit_currency,
+                        margin_currency: spec.margin_currency,
+                        calendar,
+                        frozen: spec.frozen,
+                        stops_level_ticks: 0,
+                        freeze_level_ticks: 0,
+                    },
+                )
+            })
+            .collect();
+        let orders = self
+            .orders
+            .into_iter()
+            .map(|(id, order)| {
+                (
+                    id,
+                    Order {
+                        id: order.id,
+                        account_id: order.account_id,
+                        symbol_id: order.symbol_id,
+                        client_order_id: order.client_order_id,
+                        side: order.side,
+                        order_type: order.order_type,
+                        qty: order.qty,
+                        limit_price: order.limit_price,
+                        stop_price: order.stop_price,
+                        state: order.state,
+                        fill_price: order.fill_price,
+                        deal_id: order.deal_id,
+                        reject_code: order.reject_code,
+                        created_ts_micros: order.created_ts_micros,
+                        time_in_force: TimeInForce::Gtc,
+                        expires_at_micros: None,
+                        triggered: false,
+                        triggered_ts_micros: None,
+                        updated_ts_micros: None,
+                        sl: None,
+                        tp: None,
+                        parent_order_id: None,
+                    },
+                )
+            })
+            .collect();
+        let deals = self
+            .deals
+            .into_iter()
+            .map(|(id, deal)| {
+                (
+                    id,
+                    Deal {
+                        id: deal.id,
+                        order_id: deal.order_id,
+                        account_id: deal.account_id,
+                        symbol_id: deal.symbol_id,
+                        side: deal.side,
+                        qty: deal.qty,
+                        price: deal.price,
+                        commission: deal.commission,
+                        realized_pnl: deal.realized_pnl,
+                        ts_micros: deal.ts_micros,
+                        requested_price: None,
+                        slippage: None,
+                    },
+                )
+            })
+            .collect();
+        let mut state = State {
+            schema_version: CORE_SCHEMA_VERSION,
+            shard_id: self.shard_id,
+            last_seq: self.last_seq,
+            next_account_id: self.next_account_id,
+            next_order_id: self.next_order_id,
+            next_deal_id: self.next_deal_id,
+            next_ledger_id: self.next_ledger_id,
+            next_challenge_id: self.next_challenge_id,
+            accounts: self.accounts,
+            symbols,
+            quotes: self.quotes,
+            orders,
+            deals,
+            ledger: self.ledger,
+            idempotency: self.idempotency,
+            challenges: self.challenges,
+            risk: self.risk,
+            pending_by_symbol: BTreeMap::new(),
+            expiry_schedule: BTreeMap::new(),
+        };
+        state.rebuild_pending_indexes();
+        state
+    }
+}
+
 struct CoreInner {
     data: CoreStateData,
     snapshots: SnapshotStore,
@@ -138,6 +455,74 @@ fn decode_state_data(body: &[u8]) -> Result<CoreStateData, StoreError> {
         .map_err(|e| StoreError::CorruptSnapshot(format!("core state decode: {e}")))
 }
 
+fn legacy_state_hash(state: &StateV1) -> Result<String, StoreError> {
+    let bytes = postcard::to_allocvec(state)
+        .map_err(|e| StoreError::Serialization(format!("legacy state encode: {e}")))?;
+    Ok(format!("blake3:{}", blake3::hash(&bytes).to_hex()))
+}
+
+fn decode_state_data_version(
+    body: &[u8],
+    schema_version: u32,
+) -> Result<(CoreStateData, Option<String>), StoreError> {
+    match schema_version {
+        1 => {
+            let legacy: CoreStateDataV1 = postcard::from_bytes(body).map_err(|e| {
+                StoreError::CorruptSnapshot(format!("legacy core state decode: {e}"))
+            })?;
+            let hash = legacy_state_hash(&legacy.state)?;
+            Ok((
+                CoreStateData {
+                    last_applied: legacy.last_applied,
+                    last_membership: legacy.last_membership,
+                    state: legacy.state.upcast(),
+                },
+                Some(hash),
+            ))
+        }
+        2 => {
+            let legacy: CoreStateDataV2 = postcard::from_bytes(body)
+                .map_err(|e| StoreError::CorruptSnapshot(format!("v2 core state decode: {e}")))?;
+            let bytes = postcard::to_allocvec(&legacy.state)
+                .map_err(|e| StoreError::Serialization(format!("v2 state encode: {e}")))?;
+            let hash = format!("blake3:{}", blake3::hash(&bytes).to_hex());
+            Ok((
+                CoreStateData {
+                    last_applied: legacy.last_applied,
+                    last_membership: legacy.last_membership,
+                    state: legacy.state.upcast(),
+                },
+                Some(hash),
+            ))
+        }
+        3 => Ok((decode_state_data(body)?, None)),
+        other => Err(StoreError::CorruptSnapshot(format!(
+            "unsupported core schema version {other}"
+        ))),
+    }
+}
+
+fn decode_state_data_compat(body: &[u8]) -> Result<CoreStateData, StoreError> {
+    if let Ok(data) = decode_state_data(body) {
+        return Ok(data);
+    }
+    if let Ok(legacy_v2) = postcard::from_bytes::<CoreStateDataV2>(body) {
+        return Ok(CoreStateData {
+            last_applied: legacy_v2.last_applied,
+            last_membership: legacy_v2.last_membership,
+            state: legacy_v2.state.upcast(),
+        });
+    }
+    let legacy: CoreStateDataV1 = postcard::from_bytes(body).map_err(|_| {
+        StoreError::CorruptSnapshot("core state decode failed for all versions".into())
+    })?;
+    Ok(CoreStateData {
+        last_applied: legacy.last_applied,
+        last_membership: legacy.last_membership,
+        state: legacy.state.upcast(),
+    })
+}
+
 type AppliedState = (Option<LogId<u64>>, StoredMembership<u64, BasicNode>);
 
 impl CoreStateMachine {
@@ -159,9 +544,13 @@ impl CoreStateMachine {
                         record.manifest.shard_id, shard_id
                     )));
                 }
-                let data: CoreStateData = postcard::from_bytes(&record.body)
-                    .map_err(|e| StoreError::CorruptSnapshot(format!("core state decode: {e}")))?;
-                if state_hash(&data.state)? != record.manifest.state_hash {
+                let (data, legacy_hash) =
+                    decode_state_data_version(&record.body, record.manifest.schema_version)?;
+                let hash_matches = state_hash(&data.state)? == record.manifest.state_hash
+                    || legacy_hash
+                        .map(|hash| hash == record.manifest.state_hash)
+                        .unwrap_or(false);
+                if !hash_matches {
                     return Err(StoreError::CorruptSnapshot(
                         "snapshot state hash mismatch".into(),
                     ));
@@ -315,7 +704,7 @@ impl RaftStateMachine<ReliaRaftConfig> for CoreStateMachine {
         snapshot: Box<Cursor<Vec<u8>>>,
     ) -> Result<(), StorageError<u64>> {
         let body = snapshot.into_inner();
-        let mut data = decode_state_data(&body)
+        let mut data = decode_state_data_compat(&body)
             .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Read))?;
         if let Some(log_id) = meta.last_log_id {
             data.last_applied = Some(log_id);
@@ -356,7 +745,7 @@ impl RaftStateMachine<ReliaRaftConfig> for CoreStateMachine {
         let Some(record) = record else {
             return Ok(None);
         };
-        let data = decode_state_data(&record.body)
+        let (data, _) = decode_state_data_version(&record.body, record.manifest.schema_version)
             .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Read))?;
         let last_log_id = Some(log_id_from_parts(
             record.manifest.last_log_index,
@@ -364,12 +753,19 @@ impl RaftStateMachine<ReliaRaftConfig> for CoreStateMachine {
         ));
         let meta = SnapshotMeta {
             last_log_id,
-            last_membership: data.last_membership,
+            last_membership: data.last_membership.clone(),
             snapshot_id: format!("snap-{}", record.manifest.last_log_index),
         };
+        let body = postcard::to_allocvec(&data).map_err(|e| {
+            storage_io(
+                StoreError::Serialization(format!("snapshot encode: {e}")),
+                ErrorSubject::Snapshot(None),
+                ErrorVerb::Write,
+            )
+        })?;
         Ok(Some(Snapshot {
             meta,
-            snapshot: Box::new(Cursor::new(record.body)),
+            snapshot: Box::new(Cursor::new(body)),
         }))
     }
 }
@@ -426,8 +822,10 @@ mod tests {
             contract_size: 100_000,
             profit_currency: "USD".into(),
             margin_currency: "USD".into(),
-            trading_open: true,
+            calendar: TradingCalendar::daily_utc_247(),
             frozen: false,
+            stops_level_ticks: 0,
+            freeze_level_ticks: 0,
         });
         state
     }
@@ -550,5 +948,369 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("contiguous"));
+    }
+    fn downcast_state(state: &State, trading_open: bool) -> StateV1 {
+        let symbols = state
+            .symbols
+            .iter()
+            .map(|(id, spec)| {
+                (
+                    *id,
+                    SymbolSpecV1 {
+                        symbol_id: spec.symbol_id,
+                        symbol: spec.symbol.clone(),
+                        display_name: spec.display_name.clone(),
+                        price_scale: spec.price_scale,
+                        tick_size: spec.tick_size,
+                        qty_scale: spec.qty_scale,
+                        min_qty: spec.min_qty,
+                        max_qty: spec.max_qty,
+                        qty_step: spec.qty_step,
+                        contract_size: spec.contract_size,
+                        profit_currency: spec.profit_currency.clone(),
+                        margin_currency: spec.margin_currency.clone(),
+                        trading_open,
+                        frozen: spec.frozen,
+                    },
+                )
+            })
+            .collect();
+        let orders = state
+            .orders
+            .iter()
+            .map(|(id, order)| {
+                (
+                    *id,
+                    OrderV1 {
+                        id: order.id,
+                        account_id: order.account_id,
+                        symbol_id: order.symbol_id,
+                        client_order_id: order.client_order_id.clone(),
+                        side: order.side,
+                        order_type: order.order_type,
+                        qty: order.qty,
+                        limit_price: order.limit_price,
+                        stop_price: order.stop_price,
+                        state: order.state,
+                        fill_price: order.fill_price,
+                        deal_id: order.deal_id,
+                        reject_code: order.reject_code,
+                        created_ts_micros: order.created_ts_micros,
+                    },
+                )
+            })
+            .collect();
+        let deals = state
+            .deals
+            .iter()
+            .map(|(id, deal)| {
+                (
+                    *id,
+                    DealV1 {
+                        id: deal.id,
+                        order_id: deal.order_id,
+                        account_id: deal.account_id,
+                        symbol_id: deal.symbol_id,
+                        side: deal.side,
+                        qty: deal.qty,
+                        price: deal.price,
+                        commission: deal.commission,
+                        realized_pnl: deal.realized_pnl,
+                        ts_micros: deal.ts_micros,
+                    },
+                )
+            })
+            .collect();
+        StateV1 {
+            schema_version: 1,
+            shard_id: state.shard_id,
+            last_seq: state.last_seq,
+            next_account_id: state.next_account_id,
+            next_order_id: state.next_order_id,
+            next_deal_id: state.next_deal_id,
+            next_ledger_id: state.next_ledger_id,
+            next_challenge_id: state.next_challenge_id,
+            accounts: state.accounts.clone(),
+            symbols,
+            quotes: state.quotes.clone(),
+            orders,
+            deals,
+            ledger: state.ledger.clone(),
+            idempotency: state.idempotency.clone(),
+            challenges: state.challenges.clone(),
+            risk: state.risk.clone(),
+        }
+    }
+
+    fn legacy_state() -> State {
+        let mut state = initial_state();
+        let open = envelope(
+            Command::OpenAccount {
+                currency: "USD".into(),
+                leverage: 100,
+                group_id: GroupId::new(1),
+            },
+            "open-legacy",
+            None,
+        );
+        let opened = apply_command(&mut state, &open, Timestamp::from_micros(1_000), 1);
+        let account_id = opened.response.account_id.unwrap();
+        let deposit = envelope(
+            Command::Deposit {
+                amount: Money::parse("10000.00", 2).unwrap(),
+                currency: "USD".into(),
+                reference: "legacy".into(),
+            },
+            "deposit-legacy",
+            Some(account_id),
+        );
+        apply_command(&mut state, &deposit, Timestamp::from_micros(2_000), 1);
+        let quote = envelope(
+            Command::RecordQuote {
+                symbol_id: SymbolId::new(1001),
+                bid: Price::parse("1.08421", 5).unwrap(),
+                ask: Price::parse("1.08433", 5).unwrap(),
+                quote_seq: 1,
+                source_ts_micros: 3_000,
+                accepted: true,
+            },
+            "",
+            None,
+        );
+        apply_command(&mut state, &quote, Timestamp::from_micros(3_000), 1);
+        let order = envelope(
+            Command::PlaceOrder {
+                client_order_id: "legacy-order".into(),
+                symbol_id: SymbolId::new(1001),
+                side: Side::Buy,
+                order_type: OrderType::Market,
+                qty: Qty::parse("1.00", 2).unwrap(),
+                limit_price: None,
+                stop_price: None,
+                sl: None,
+                tp: None,
+            },
+            "order-legacy",
+            Some(account_id),
+        );
+        let placed = apply_command(&mut state, &order, Timestamp::from_micros(4_000), 1);
+        assert!(placed.response.is_ok());
+        state
+    }
+
+    #[tokio::test]
+    async fn v1_snapshot_upcasts_to_v2_and_tail_replay_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = legacy_state();
+        let legacy = downcast_state(&current, true);
+        let legacy_hash = legacy_state_hash(&legacy).unwrap();
+        let last_log_id = Some(log_id_from_parts(4, 1));
+        let body = postcard::to_allocvec(&CoreStateDataV1 {
+            last_applied: last_log_id,
+            last_membership: StoredMembership::default(),
+            state: legacy,
+        })
+        .unwrap();
+        let snapshot_store = SnapshotStore::new(dir.path());
+        let manifest =
+            SnapshotManifest::new(0, 1, current.last_seq.get(), 4, 1, legacy_hash, 0, "none");
+        snapshot_store.write(manifest, &body).unwrap();
+        let loaded = snapshot_store.load().unwrap().unwrap();
+        assert_eq!(loaded.manifest.schema_version, 1);
+
+        let mut sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+        let restored = sm.snapshot_view();
+        assert_eq!(restored.schema_version, 3);
+        assert_eq!(restored.accounts.len(), 1);
+        let spec = &restored.symbols[&SymbolId::new(1001)];
+        assert!(spec.calendar.is_open(Timestamp::from_micros(4_000)));
+        assert_eq!(spec.stops_level_ticks, 0);
+        assert_eq!(spec.freeze_level_ticks, 0);
+        assert_eq!(restored.orders.len(), 1);
+        let order = restored.orders.values().next().unwrap();
+        assert_eq!(order.time_in_force, TimeInForce::Gtc);
+        assert_eq!(order.expires_at_micros, None);
+        assert!(!order.triggered);
+        assert_eq!(order.sl, None);
+        assert_eq!(order.tp, None);
+        assert_eq!(order.parent_order_id, None);
+        assert_eq!(restored.deals.len(), 1);
+        let deal = restored.deals.values().next().unwrap();
+        assert_eq!(deal.requested_price, None);
+        assert_eq!(deal.slippage, None);
+        assert!(restored.pending_by_symbol.is_empty());
+        assert!(restored.expiry_schedule.is_empty());
+        assert_eq!(sm.applied().unwrap().0.unwrap().index, 4);
+
+        let quote = envelope(
+            Command::RecordQuote {
+                symbol_id: SymbolId::new(1001),
+                bid: Price::parse("1.08500", 5).unwrap(),
+                ask: Price::parse("1.08510", 5).unwrap(),
+                quote_seq: 2,
+                source_ts_micros: 5_000,
+                accepted: true,
+            },
+            "",
+            None,
+        );
+        let tail = normal(5, 1, 5_000, quote.clone());
+        sm.apply(vec![tail]).await.unwrap();
+        let mut expected = restored.as_ref().clone();
+        apply_command(&mut expected, &quote, Timestamp::from_micros(5_000), 1);
+        assert_eq!(
+            state_hash(&sm.snapshot_view()).unwrap(),
+            state_hash(&expected).unwrap()
+        );
+        assert_eq!(sm.applied().unwrap().0.unwrap().index, 5);
+        // A new v2 snapshot after the tail carries schema version 2.
+        use openraft::storage::RaftSnapshotBuilder;
+        let snapshot = sm.build_snapshot().await.unwrap();
+        assert_eq!(snapshot.meta.last_log_id.unwrap().index, 5);
+        let loaded = snapshot_store.load().unwrap().unwrap();
+        assert_eq!(loaded.manifest.schema_version, 3);
+    }
+
+    fn downcast_state_v2(state: &State) -> StateV2 {
+        let orders = state
+            .orders
+            .iter()
+            .map(|(id, order)| {
+                (
+                    *id,
+                    OrderV2 {
+                        id: order.id,
+                        account_id: order.account_id,
+                        symbol_id: order.symbol_id,
+                        client_order_id: order.client_order_id.clone(),
+                        side: order.side,
+                        order_type: order.order_type,
+                        qty: order.qty,
+                        limit_price: order.limit_price,
+                        stop_price: order.stop_price,
+                        state: order.state,
+                        fill_price: order.fill_price,
+                        deal_id: order.deal_id,
+                        reject_code: order.reject_code,
+                        created_ts_micros: order.created_ts_micros,
+                        time_in_force: order.time_in_force,
+                        expires_at_micros: order.expires_at_micros,
+                        triggered: order.triggered,
+                        triggered_ts_micros: order.triggered_ts_micros,
+                        updated_ts_micros: order.updated_ts_micros,
+                    },
+                )
+            })
+            .collect();
+        StateV2 {
+            schema_version: 2,
+            shard_id: state.shard_id,
+            last_seq: state.last_seq,
+            next_account_id: state.next_account_id,
+            next_order_id: state.next_order_id,
+            next_deal_id: state.next_deal_id,
+            next_ledger_id: state.next_ledger_id,
+            next_challenge_id: state.next_challenge_id,
+            accounts: state.accounts.clone(),
+            symbols: state.symbols.clone(),
+            quotes: state.quotes.clone(),
+            orders,
+            deals: state.deals.clone(),
+            ledger: state.ledger.clone(),
+            idempotency: state.idempotency.clone(),
+            challenges: state.challenges.clone(),
+            risk: state.risk.clone(),
+            pending_by_symbol: state.pending_by_symbol.clone(),
+            expiry_schedule: state.expiry_schedule.clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_snapshot_upcasts_to_v3_and_preserves_pending_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut current = legacy_state();
+        let account_id = AccountId::new(1);
+        let pending = envelope(
+            Command::PlaceOrderV2 {
+                client_order_id: "legacy-v2-pending".into(),
+                symbol_id: SymbolId::new(1001),
+                side: Side::Buy,
+                order_type: OrderType::Limit,
+                qty: Qty::parse("1.00", 2).unwrap(),
+                limit_price: Some(Price::parse("1.05000", 5).unwrap()),
+                stop_price: None,
+                sl: None,
+                tp: None,
+                time_in_force: TimeInForce::Gtc,
+                expires_at_micros: None,
+            },
+            "pending-v2",
+            Some(account_id),
+        );
+        let placed = apply_command(&mut current, &pending, Timestamp::from_micros(5_000), 1);
+        assert!(placed.response.is_ok(), "{:?}", placed.response);
+        let legacy = downcast_state_v2(&current);
+        let bytes = postcard::to_allocvec(&legacy).unwrap();
+        let legacy_hash = format!("blake3:{}", blake3::hash(&bytes).to_hex());
+        let body = postcard::to_allocvec(&CoreStateDataV2 {
+            last_applied: Some(log_id_from_parts(5, 1)),
+            last_membership: StoredMembership::default(),
+            state: legacy,
+        })
+        .unwrap();
+        SnapshotStore::new(dir.path())
+            .write(
+                SnapshotManifest::new(0, 2, current.last_seq.get(), 5, 1, legacy_hash, 0, "none"),
+                &body,
+            )
+            .unwrap();
+        let sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+        let restored = sm.snapshot_view();
+        assert_eq!(restored.schema_version, 3);
+        assert_eq!(restored.orders.len(), 2);
+        let pending_order = restored
+            .orders
+            .values()
+            .find(|o| o.client_order_id == "legacy-v2-pending")
+            .unwrap();
+        assert_eq!(pending_order.state, OrderState::Pending);
+        assert_eq!(pending_order.sl, None);
+        assert_eq!(pending_order.tp, None);
+        assert_eq!(pending_order.parent_order_id, None);
+        assert!(pending_order.time_in_force == TimeInForce::Gtc);
+        assert!(restored
+            .pending_by_symbol
+            .get(&SymbolId::new(1001))
+            .unwrap()
+            .contains(&pending_order.id));
+        assert_eq!(sm.applied().unwrap().0.unwrap().index, 5);
+    }
+
+    #[tokio::test]
+    async fn v1_closed_symbol_upcasts_to_closed_calendar() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = legacy_state();
+        let legacy = downcast_state(&current, false);
+        let legacy_hash = legacy_state_hash(&legacy).unwrap();
+        let body = postcard::to_allocvec(&CoreStateDataV1 {
+            last_applied: Some(log_id_from_parts(4, 1)),
+            last_membership: StoredMembership::default(),
+            state: legacy,
+        })
+        .unwrap();
+        SnapshotStore::new(dir.path())
+            .write(
+                SnapshotManifest::new(0, 1, current.last_seq.get(), 4, 1, legacy_hash, 0, "none"),
+                &body,
+            )
+            .unwrap();
+        let sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+        let restored = sm.snapshot_view();
+        let spec = &restored.symbols[&SymbolId::new(1001)];
+        assert!(!spec.calendar.is_open(Timestamp::from_micros(4_000)));
+        assert_eq!(
+            spec.calendar.next_close(Timestamp::from_micros(4_000)),
+            None
+        );
     }
 }

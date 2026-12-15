@@ -5,7 +5,7 @@ use relia_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::state::{ChallengeRules, OrderType, Side};
+use crate::state::{ChallengeRules, OrderType, Side, TimeInForce};
 
 /// Current command envelope version.
 pub const COMMAND_VERSION: u16 = 1;
@@ -87,6 +87,42 @@ pub enum Command {
         source_ts_micros: u64,
         accepted: bool,
     },
+    /// Versioned placement command with pending order types, TIF, and expiry.
+    PlaceOrderV2 {
+        client_order_id: String,
+        symbol_id: SymbolId,
+        side: Side,
+        order_type: OrderType,
+        qty: Qty,
+        limit_price: Option<Price>,
+        stop_price: Option<Price>,
+        sl: Option<Price>,
+        tp: Option<Price>,
+        time_in_force: TimeInForce,
+        expires_at_micros: Option<u64>,
+    },
+    /// Modify a pending order.
+    ModifyOrder {
+        order_id: OrderId,
+        qty: Option<Qty>,
+        limit_price: Option<Price>,
+        stop_price: Option<Price>,
+        time_in_force: Option<TimeInForce>,
+        expires_at_micros: Option<u64>,
+    },
+    /// Modify a pending order including attached SL/TP protection.
+    ModifyOrderV2 {
+        order_id: OrderId,
+        qty: Option<Qty>,
+        limit_price: Option<Price>,
+        stop_price: Option<Price>,
+        time_in_force: Option<TimeInForce>,
+        expires_at_micros: Option<u64>,
+        sl: Option<Price>,
+        tp: Option<Price>,
+        clear_sl: bool,
+        clear_tp: bool,
+    },
 }
 
 impl Command {
@@ -105,6 +141,9 @@ impl Command {
             Self::StartChallenge { .. } => "StartChallenge",
             Self::ResetChallenge { .. } => "ResetChallenge",
             Self::RecordQuote { .. } => "RecordQuote",
+            Self::PlaceOrderV2 { .. } => "PlaceOrderV2",
+            Self::ModifyOrder { .. } => "ModifyOrder",
+            Self::ModifyOrderV2 { .. } => "ModifyOrderV2",
         }
     }
 }

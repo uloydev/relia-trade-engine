@@ -23,8 +23,10 @@ fn eurusd_spec() -> SymbolSpec {
         contract_size: 100_000,
         profit_currency: "USD".into(),
         margin_currency: "USD".into(),
-        trading_open: true,
+        calendar: crate::TradingCalendar::daily_utc_247(),
         frozen: false,
+        stops_level_ticks: 0,
+        freeze_level_ticks: 0,
     }
 }
 

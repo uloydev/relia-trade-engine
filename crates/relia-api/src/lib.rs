@@ -13,9 +13,9 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use relia_types::{AccountId, ChallengeId};
+use relia_types::{AccountId, ChallengeId, OrderId};
 use serde::Deserialize;
 
 pub use backend::Backend;
@@ -182,6 +182,35 @@ async fn place_order(
         .map_err(map_err)
 }
 
+async fn modify_order(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Path(order_id): Path<u64>,
+    Json(request): Json<ModifyOrderRequest>,
+) -> Result<Json<OrderResult>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
+    let key = idempotency_key(&headers).map_err(map_err)?;
+    backend
+        .modify_order(&session, OrderId::new(order_id), request, &key)
+        .await
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn cancel_order(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+    Path(order_id): Path<u64>,
+) -> Result<Json<OrderResult>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
+    let key = idempotency_key(&headers).map_err(map_err)?;
+    backend
+        .cancel_order(&session, OrderId::new(order_id), &key)
+        .await
+        .map(Json)
+        .map_err(map_err)
+}
+
 async fn close_position(
     State(backend): State<Arc<dyn Backend>>,
     headers: HeaderMap,
@@ -300,6 +329,10 @@ pub fn router(backend: Arc<dyn Backend>) -> Router {
             post(close_position),
         )
         .route("/v1/orders", post(place_order))
+        .route(
+            "/v1/orders/{order_id}",
+            patch(modify_order).delete(cancel_order),
+        )
         .route("/v1/admin/accounts/{account_id}/deposit", post(deposit))
         .route("/v1/admin/accounts/{account_id}/withdraw", post(withdraw))
         .route(

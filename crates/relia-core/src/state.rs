@@ -1,6 +1,6 @@
 //! Deterministic state types for the engine core.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use relia_types::{
     AccountId, ChallengeId, DealId, ErrorCode, GroupId, Money, OrderId, Price, Qty, Seq, ShardId,
@@ -8,10 +8,11 @@ use relia_types::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::calendar::TradingCalendar;
 use crate::command::{Command, CommandResponse};
 
 /// Schema version of the serialized state.
-pub const CORE_SCHEMA_VERSION: u32 = 1;
+pub const CORE_SCHEMA_VERSION: u32 = 3;
 /// Account currency scale in the MVP (USD cents).
 pub const MONEY_SCALE: u8 = 2;
 /// Quotes older than this are stale and block new orders.
@@ -47,7 +48,7 @@ impl Side {
     }
 }
 
-/// Order type. MVP accepts market orders only; other variants are rejected.
+/// Order type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrderType {
@@ -55,6 +56,19 @@ pub enum OrderType {
     Limit,
     Stop,
     StopLimit,
+}
+
+/// Time in force for pending and immediate orders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeInForce {
+    /// Rest until filled or cancelled; optional per-symbol maximum age.
+    #[default]
+    Gtc,
+    /// Expire at the next session close.
+    Day,
+    /// Expire at an explicit timestamp.
+    Gtd,
 }
 
 /// Order lifecycle state.
@@ -67,6 +81,9 @@ pub enum OrderState {
     Rejected,
     Cancelled,
     Expired,
+    Pending,
+    /// Resting protective SL/TP order created after an entry fill.
+    Active,
 }
 
 /// Account lifecycle state.
@@ -126,8 +143,10 @@ pub struct SymbolSpec {
     pub contract_size: i64,
     pub profit_currency: String,
     pub margin_currency: String,
-    pub trading_open: bool,
+    pub calendar: TradingCalendar,
     pub frozen: bool,
+    pub stops_level_ticks: u32,
+    pub freeze_level_ticks: u32,
 }
 
 /// Last accepted quote for a symbol.
@@ -171,6 +190,17 @@ pub struct Order {
     pub deal_id: Option<DealId>,
     pub reject_code: Option<ErrorCode>,
     pub created_ts_micros: Timestamp,
+    pub time_in_force: TimeInForce,
+    pub expires_at_micros: Option<Timestamp>,
+    pub triggered: bool,
+    pub triggered_ts_micros: Option<Timestamp>,
+    pub updated_ts_micros: Option<Timestamp>,
+    /// Attached stop-loss price on the entry order (never set on protective orders).
+    pub sl: Option<Price>,
+    /// Attached take-profit price on the entry order (never set on protective orders).
+    pub tp: Option<Price>,
+    /// Entry order that generated this protective SL/TP order; also identifies its OCO pair.
+    pub parent_order_id: Option<OrderId>,
 }
 
 /// Executed deal.
@@ -186,6 +216,8 @@ pub struct Deal {
     pub commission: Money,
     pub realized_pnl: Money,
     pub ts_micros: Timestamp,
+    pub requested_price: Option<Price>,
+    pub slippage: Option<Price>,
 }
 
 /// Engine account with cached aggregates.
@@ -309,6 +341,8 @@ pub struct State {
     pub idempotency: BTreeMap<String, IdempotencyRecord>,
     pub challenges: BTreeMap<ChallengeId, Challenge>,
     pub risk: RiskConfig,
+    pub pending_by_symbol: BTreeMap<SymbolId, BTreeSet<OrderId>>,
+    pub expiry_schedule: BTreeMap<Timestamp, BTreeSet<OrderId>>,
 }
 
 impl State {
@@ -332,6 +366,28 @@ impl State {
             idempotency: BTreeMap::new(),
             challenges: BTreeMap::new(),
             risk: RiskConfig::default(),
+            pending_by_symbol: BTreeMap::new(),
+            expiry_schedule: BTreeMap::new(),
+        }
+    }
+
+    /// Rebuild pending and expiry indexes from the orders map.
+    pub fn rebuild_pending_indexes(&mut self) {
+        self.pending_by_symbol.clear();
+        self.expiry_schedule.clear();
+        for order in self.orders.values() {
+            if matches!(order.state, OrderState::Pending | OrderState::Active) {
+                self.pending_by_symbol
+                    .entry(order.symbol_id)
+                    .or_default()
+                    .insert(order.id);
+                if let Some(expires) = order.expires_at_micros {
+                    self.expiry_schedule
+                        .entry(expires)
+                        .or_default()
+                        .insert(order.id);
+                }
+            }
         }
     }
 

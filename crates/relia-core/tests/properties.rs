@@ -1,11 +1,11 @@
 use proptest::prelude::*;
 use relia_core::{
     apply_command, margin_level_bps, ChallengePhase, ChallengeRules, Command, CommandEnvelope,
-    EventEnvelope, EventPayload, LedgerAccount, OrderType, RuleCode, Side, State, SymbolSpec,
-    COMMAND_VERSION, MONEY_SCALE,
+    EventEnvelope, EventPayload, LedgerAccount, OrderState, OrderType, RuleCode, Side, State,
+    SymbolSpec, TimeInForce, COMMAND_VERSION, MONEY_SCALE,
 };
 use relia_types::{
-    AccountId, ChallengeId, ErrorCode, GroupId, Money, Price, Qty, Seq, ShardId, SymbolId,
+    AccountId, ChallengeId, ErrorCode, GroupId, Money, OrderId, Price, Qty, Seq, ShardId, SymbolId,
     TenantId, Timestamp,
 };
 
@@ -26,8 +26,10 @@ fn spec() -> SymbolSpec {
         contract_size: 100_000,
         profit_currency: "USD".into(),
         margin_currency: "USD".into(),
-        trading_open: true,
+        calendar: relia_core::TradingCalendar::daily_utc_247(),
         frozen: false,
+        stops_level_ticks: 0,
+        freeze_level_ticks: 0,
     }
 }
 
@@ -793,4 +795,404 @@ fn margin_call_and_stop_out_threshold_boundaries() {
     );
     assert_ledger_and_cache(&state);
     assert!(state.accounts[&account_id].equity.minor() >= 0);
+}
+
+#[derive(Debug, Clone)]
+enum PendingAction {
+    PlaceLimit {
+        buy: bool,
+        qty: i64,
+        offset: i64,
+    },
+    PlaceLimitGtd {
+        buy: bool,
+        qty: i64,
+        offset: i64,
+        expiry_offset: u64,
+    },
+    PlaceStop {
+        buy: bool,
+        qty: i64,
+        offset: i64,
+    },
+    PlaceStopLimit {
+        buy: bool,
+        qty: i64,
+        stop_offset: i64,
+        limit_offset: i64,
+    },
+    Quote {
+        bid: i64,
+        spread: i64,
+    },
+    Modify {
+        pick: u64,
+        qty: i64,
+        offset: i64,
+    },
+    Cancel {
+        pick: u64,
+    },
+    PlaceProtectedMarket {
+        buy: bool,
+        qty: i64,
+        sl_offset: i64,
+        tp_offset: i64,
+        both: bool,
+    },
+    PartialClose {
+        qty: i64,
+    },
+}
+
+fn pending_action_strategy() -> impl Strategy<Value = PendingAction> {
+    prop_oneof![
+        4 => (any::<bool>(), 1i64..=100, -8000i64..=8000).prop_map(|(buy, qty, offset)| PendingAction::PlaceLimit { buy, qty, offset }),
+        2 => (any::<bool>(), 1i64..=100, -8000i64..=8000, 1u64..=40_000).prop_map(|(buy, qty, offset, expiry_offset)| PendingAction::PlaceLimitGtd { buy, qty, offset, expiry_offset }),
+        3 => (any::<bool>(), 1i64..=100, -8000i64..=8000).prop_map(|(buy, qty, offset)| PendingAction::PlaceStop { buy, qty, offset }),
+        2 => (any::<bool>(), 1i64..=100, -8000i64..=8000, -8000i64..=8000).prop_map(|(buy, qty, stop_offset, limit_offset)| PendingAction::PlaceStopLimit { buy, qty, stop_offset, limit_offset }),
+        5 => (105_000i64..=115_000, 1i64..=500).prop_map(|(bid, spread)| PendingAction::Quote { bid, spread }),
+        3 => (0u64..=1000, 1i64..=100, -8000i64..=8000).prop_map(|(pick, qty, offset)| PendingAction::Modify { pick, qty, offset }),
+        2 => (0u64..=1000).prop_map(|pick| PendingAction::Cancel { pick }),
+        3 => (any::<bool>(), 1i64..=100, -3000i64..=-100, 100i64..=3000, any::<bool>()).prop_map(|(buy, qty, sl_offset, tp_offset, both)| {
+            PendingAction::PlaceProtectedMarket {
+                buy,
+                qty,
+                sl_offset: if buy { sl_offset } else { -sl_offset },
+                tp_offset: if buy { tp_offset } else { -tp_offset },
+                both,
+            }
+        }),
+        2 => (1i64..=100).prop_map(|qty| PendingAction::PartialClose { qty }),
+    ]
+}
+
+fn assert_pending_indexes(state: &State) {
+    let mut expected_pending: std::collections::BTreeMap<
+        SymbolId,
+        std::collections::BTreeSet<OrderId>,
+    > = Default::default();
+    let mut expected_expiry: std::collections::BTreeMap<
+        Timestamp,
+        std::collections::BTreeSet<OrderId>,
+    > = Default::default();
+    for order in state.orders.values() {
+        if matches!(order.state, OrderState::Pending | OrderState::Active) {
+            expected_pending
+                .entry(order.symbol_id)
+                .or_default()
+                .insert(order.id);
+            if order.state == OrderState::Pending {
+                if let Some(expires) = order.expires_at_micros {
+                    expected_expiry.entry(expires).or_default().insert(order.id);
+                }
+            }
+        }
+    }
+    assert_eq!(state.pending_by_symbol, expected_pending);
+    assert_eq!(state.expiry_schedule, expected_expiry);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn pending_trigger_expiry_modify_cancel_streams_preserve_invariants(
+        actions in prop::collection::vec(pending_action_strategy(), 1..=35),
+    ) {
+        let mut state = seeded_state();
+        let mut events = Vec::new();
+        let mut ts = 1_000_000u64;
+        let mut key_counter = 0u64;
+        let opened = envelope(
+            Command::OpenAccount {
+                currency: "USD".into(),
+                leverage: 100,
+                group_id: GroupId::new(1),
+            },
+            "pending-open",
+            None,
+            "pending-open",
+            ts,
+        );
+        let opened_out = apply_command(&mut state, &opened, Timestamp::from_micros(ts), 1);
+        events.extend(opened_out.events);
+        let account_id = opened_out.response.account_id.unwrap();
+        let deposit = envelope(
+            Command::Deposit {
+                amount: Money::parse("10000000.00", MONEY_SCALE).unwrap(),
+                currency: "USD".into(),
+                reference: "seed".into(),
+            },
+            "pending-deposit",
+            Some(account_id),
+            "pending-deposit",
+            ts,
+        );
+        let deposited = apply_command(&mut state, &deposit, Timestamp::from_micros(ts), 1);
+        events.extend(deposited.events);
+        let quote = envelope(
+            Command::RecordQuote {
+                symbol_id: SYMBOL,
+                bid: Price::try_new(110_000, 5).unwrap(),
+                ask: Price::try_new(110_010, 5).unwrap(),
+                quote_seq: 1,
+                source_ts_micros: ts,
+                accepted: true,
+            },
+            "",
+            None,
+            "pending-quote-0",
+            ts,
+        );
+        let quote_out = apply_command(&mut state, &quote, Timestamp::from_micros(ts), 1);
+        events.extend(quote_out.events);
+
+        let mut quote_seq = 1u64;
+        let mut filled_orders: std::collections::BTreeSet<OrderId> = Default::default();
+
+        for action in actions {
+            ts += 1_000;
+            key_counter += 1;
+            let key = format!("pending-key-{key_counter}");
+            let command_id = format!("pending-cmd-{key_counter}");
+            let pending_ids: Vec<OrderId> = state
+                .pending_by_symbol
+                .get(&SYMBOL)
+                .map(|set| set.iter().copied().collect())
+                .unwrap_or_default();
+            let payload = match action {
+                PendingAction::PlaceLimit { buy, qty, offset } => Command::PlaceOrderV2 {
+                    client_order_id: format!("client-{key_counter}"),
+                    symbol_id: SYMBOL,
+                    side: if buy { Side::Buy } else { Side::Sell },
+                    order_type: OrderType::Limit,
+                    qty: Qty::try_new(qty, 2).unwrap(),
+                    limit_price: Some(Price::try_new(110_000 + offset, 5).unwrap()),
+                    stop_price: None,
+                    sl: None,
+                    tp: None,
+                    time_in_force: TimeInForce::Gtc,
+                    expires_at_micros: None,
+                },
+                PendingAction::PlaceLimitGtd { buy, qty, offset, expiry_offset } => Command::PlaceOrderV2 {
+                    client_order_id: format!("client-{key_counter}"),
+                    symbol_id: SYMBOL,
+                    side: if buy { Side::Buy } else { Side::Sell },
+                    order_type: OrderType::Limit,
+                    qty: Qty::try_new(qty, 2).unwrap(),
+                    limit_price: Some(Price::try_new(110_000 + offset, 5).unwrap()),
+                    stop_price: None,
+                    sl: None,
+                    tp: None,
+                    time_in_force: TimeInForce::Gtd,
+                    expires_at_micros: Some(ts + expiry_offset),
+                },
+                PendingAction::PlaceStop { buy, qty, offset } => Command::PlaceOrderV2 {
+                    client_order_id: format!("client-{key_counter}"),
+                    symbol_id: SYMBOL,
+                    side: if buy { Side::Buy } else { Side::Sell },
+                    order_type: OrderType::Stop,
+                    qty: Qty::try_new(qty, 2).unwrap(),
+                    limit_price: None,
+                    stop_price: Some(Price::try_new(110_000 + offset, 5).unwrap()),
+                    sl: None,
+                    tp: None,
+                    time_in_force: TimeInForce::Gtc,
+                    expires_at_micros: None,
+                },
+                PendingAction::PlaceStopLimit { buy, qty, stop_offset, limit_offset } => Command::PlaceOrderV2 {
+                    client_order_id: format!("client-{key_counter}"),
+                    symbol_id: SYMBOL,
+                    side: if buy { Side::Buy } else { Side::Sell },
+                    order_type: OrderType::StopLimit,
+                    qty: Qty::try_new(qty, 2).unwrap(),
+                    limit_price: Some(Price::try_new(110_000 + limit_offset, 5).unwrap()),
+                    stop_price: Some(Price::try_new(110_000 + stop_offset, 5).unwrap()),
+                    sl: None,
+                    tp: None,
+                    time_in_force: TimeInForce::Gtc,
+                    expires_at_micros: None,
+                },
+                PendingAction::Quote { bid, spread } => {
+                    quote_seq += 1;
+                    Command::RecordQuote {
+                        symbol_id: SYMBOL,
+                        bid: Price::try_new(bid, 5).unwrap(),
+                        ask: Price::try_new(bid + spread, 5).unwrap(),
+                        quote_seq,
+                        source_ts_micros: ts,
+                        accepted: true,
+                    }
+                }
+                PendingAction::Modify { pick, qty, offset } => {
+                    if pending_ids.is_empty() {
+                        Command::Deposit {
+                            amount: Money::try_new(1, MONEY_SCALE).unwrap(),
+                            currency: "USD".into(),
+                            reference: "noop".into(),
+                        }
+                    } else {
+                        let order_id = pending_ids[(pick as usize) % pending_ids.len()];
+                        Command::ModifyOrder {
+                            order_id,
+                            qty: Some(Qty::try_new(qty, 2).unwrap()),
+                            limit_price: Some(Price::try_new(110_000 + offset, 5).unwrap()),
+                            stop_price: None,
+                            time_in_force: None,
+                            expires_at_micros: None,
+                        }
+                    }
+                }
+                PendingAction::Cancel { pick } => {
+                    if pending_ids.is_empty() {
+                        Command::Deposit {
+                            amount: Money::try_new(1, MONEY_SCALE).unwrap(),
+                            currency: "USD".into(),
+                            reference: "noop".into(),
+                        }
+                    } else {
+                        let order_id = pending_ids[(pick as usize) % pending_ids.len()];
+                        Command::CancelOrder { order_id }
+                    }
+                }
+                PendingAction::PlaceProtectedMarket { buy, qty, sl_offset, tp_offset, both } => {
+                    let reference = 110_000i64;
+                    let sl = Some(Price::try_new(reference + sl_offset, 5).unwrap());
+                    let tp = if both { Some(Price::try_new(reference + tp_offset, 5).unwrap()) } else { None };
+                    Command::PlaceOrderV2 {
+                        client_order_id: format!("protect-{key_counter}"),
+                        symbol_id: SYMBOL,
+                        side: if buy { Side::Buy } else { Side::Sell },
+                        order_type: OrderType::Market,
+                        qty: Qty::try_new(qty, 2).unwrap(),
+                        limit_price: None,
+                        stop_price: None,
+                        sl,
+                        tp,
+                        time_in_force: TimeInForce::Gtc,
+                        expires_at_micros: None,
+                    }
+                }
+                PendingAction::PartialClose { qty: close_minor } => {
+                    let pos_abs = state
+                        .accounts
+                        .get(&account_id)
+                        .and_then(|acc| acc.positions.get(&SYMBOL))
+                        .and_then(|pos| pos.qty.minor().checked_abs())
+                        .unwrap_or(0);
+                    if pos_abs <= 0 {
+                        Command::Deposit {
+                            amount: Money::try_new(1, MONEY_SCALE).unwrap(),
+                            currency: "USD".into(),
+                            reference: "noop".into(),
+                        }
+                    } else {
+                        let amount = close_minor.min(pos_abs);
+                        Command::ClosePosition {
+                            symbol_id: SYMBOL,
+                            qty: Some(Qty::try_new(amount, state.accounts[&account_id].positions[&SYMBOL].qty.scale()).unwrap()),
+                        }
+                    }
+                }
+            };
+            let account = match payload {
+                Command::RecordQuote { .. } => None,
+                _ => Some(account_id),
+            };
+            let env = envelope(payload, &key, account, &command_id, ts);
+            let outcome = apply_command(&mut state, &env, Timestamp::from_micros(ts), 1);
+            for event in &outcome.events {
+                if let EventPayload::OrderFilled { order_id, .. } = event.payload {
+                    prop_assert!(filled_orders.insert(order_id), "order filled twice: {order_id:?}");
+                }
+            }
+            events.extend(outcome.events);
+
+            assert_events_gap_free(&events);
+            prop_assert_eq!(state.last_seq, Seq::new(events.len() as u64));
+            assert_ledger_and_cache(&state);
+            assert_pending_indexes(&state);
+
+            for order in state.orders.values() {
+                match order.state {
+                    OrderState::Pending => {
+                        prop_assert_eq!(order.fill_price, None);
+                        prop_assert_eq!(order.deal_id, None);
+                        prop_assert!(state
+                            .pending_by_symbol
+                            .get(&order.symbol_id)
+                            .map(|set| set.contains(&order.id))
+                            .unwrap_or(false));
+                    }
+                    OrderState::Filled => {
+                        let Some(deal_id) = order.deal_id else {
+                            prop_assert!(false, "filled order missing deal id");
+                            continue;
+                        };
+                        let deal = state.deals.get(&deal_id).expect("filled order deal missing");
+                        prop_assert_eq!(deal.order_id, Some(order.id));
+                        let linked_deals = state
+                            .deals
+                            .values()
+                            .filter(|deal| deal.order_id == Some(order.id))
+                            .count();
+                        prop_assert_eq!(linked_deals, 1);
+                    }
+                    _ => {}
+                }
+            }
+            for account in state.accounts.values() {
+                for (symbol_id, position) in &account.positions {
+                    let pos_abs = position.qty.minor().checked_abs().unwrap_or(0);
+                    let protective: Vec<&relia_core::Order> = state
+                        .orders
+                        .values()
+                        .filter(|order| {
+                            order.account_id == account.id
+                                && order.symbol_id == *symbol_id
+                                && order.parent_order_id.is_some()
+                                && order.state == OrderState::Active
+                        })
+                        .collect();
+                    prop_assert!(protective.len() <= 2);
+                    let expected_side = if position.qty.minor() > 0 { Side::Sell } else { Side::Buy };
+                    for order in protective {
+                        prop_assert_eq!(order.side, expected_side);
+                        prop_assert_eq!(order.qty.minor(), pos_abs);
+                    }
+                }
+                let orphan_active = state.orders.values().any(|order| {
+                    order.account_id == account.id
+                        && order.parent_order_id.is_some()
+                        && order.state == OrderState::Active
+                        && !account
+                            .positions
+                            .get(&order.symbol_id)
+                            .map(|position| position.qty.minor() != 0)
+                            .unwrap_or(false)
+                });
+                prop_assert!(!orphan_active);
+            }
+            for account in state.accounts.values() {
+                if matches!(
+                    account.status,
+                    relia_core::AccountStatus::StopOut
+                        | relia_core::AccountStatus::Suspended
+                        | relia_core::AccountStatus::Closed
+                ) {
+                    let inactive_has_no_pending = state.orders.values().all(|order| {
+                        order.account_id != account.id
+                            || !matches!(order.state, OrderState::Pending | OrderState::Active)
+                    });
+                    prop_assert!(inactive_has_no_pending);
+                }
+                if account.status == relia_core::AccountStatus::StopOut && state.risk.nbp_enabled {
+                    prop_assert!(account.balance.minor() >= 0);
+                    prop_assert!(account.equity.minor() >= 0);
+                }
+            }
+        }
+        let _ = ErrorCode::Internal;
+    }
 }

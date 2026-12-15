@@ -52,6 +52,9 @@ pub struct SymbolView {
     pub qty_step: String,
     pub contract_size: i64,
     pub session_status: String,
+    pub next_session_close_micros: Option<u64>,
+    pub stops_level_ticks: u32,
+    pub freeze_level_ticks: u32,
     pub frozen: bool,
 }
 
@@ -95,6 +98,8 @@ pub struct PositionView {
     pub mark_price: String,
     pub unrealized_pnl: String,
     pub required_margin: String,
+    pub stop_loss: Option<String>,
+    pub take_profit: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,7 +112,18 @@ pub struct OrderView {
     pub order_type: String,
     pub qty: String,
     pub state: String,
+    pub limit_price: Option<String>,
+    pub stop_price: Option<String>,
+    pub time_in_force: String,
+    pub expires_at_micros: Option<u64>,
+    pub triggered: bool,
+    pub triggered_ts_micros: Option<u64>,
+    pub updated_ts_micros: Option<u64>,
     pub fill_price: Option<String>,
+    pub slippage: Option<String>,
+    pub sl: Option<String>,
+    pub tp: Option<String>,
+    pub parent_order_id: Option<u64>,
     pub deal_id: Option<u64>,
     pub reject_code: Option<String>,
     pub realized_pnl: Option<String>,
@@ -127,10 +143,40 @@ pub struct PlaceOrderRequest {
     pub qty: String,
     #[serde(default = "default_order_type")]
     pub order_type: String,
+    #[serde(default)]
+    pub limit_price: Option<String>,
+    #[serde(default)]
+    pub stop_price: Option<String>,
+    #[serde(default)]
+    pub time_in_force: Option<String>,
+    #[serde(default)]
+    pub expires_at_micros: Option<u64>,
+    #[serde(default, alias = "stop_loss")]
+    pub sl: Option<String>,
+    #[serde(default, alias = "take_profit")]
+    pub tp: Option<String>,
 }
 
 fn default_order_type() -> String {
     "market".into()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct ModifyOrderRequest {
+    #[serde(default)]
+    pub qty: Option<String>,
+    #[serde(default)]
+    pub limit_price: Option<String>,
+    #[serde(default)]
+    pub stop_price: Option<String>,
+    #[serde(default)]
+    pub time_in_force: Option<String>,
+    #[serde(default)]
+    pub expires_at_micros: Option<u64>,
+    #[serde(default, alias = "stop_loss")]
+    pub sl: Option<String>,
+    #[serde(default, alias = "take_profit")]
+    pub tp: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]

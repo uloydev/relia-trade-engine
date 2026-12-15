@@ -1,13 +1,13 @@
 //! Backend trait implemented by the node; the API layer holds no business logic.
 
 use async_trait::async_trait;
-use relia_types::{AccountId, ChallengeId};
+use relia_types::{AccountId, ChallengeId, OrderId};
 
 use crate::error::ApiError;
 use crate::model::{
     AccountView, ChallengeView, ClosePositionRequest, DepositRequest, LoginRequest, LoginResponse,
-    OrderResult, OrderView, PlaceOrderRequest, PositionView, QuoteView, Session,
-    StartChallengeRequest, SymbolView, WithdrawRequest,
+    ModifyOrderRequest, OrderResult, OrderView, PlaceOrderRequest, PositionView, QuoteView,
+    Session, StartChallengeRequest, SymbolView, WithdrawRequest,
 };
 
 /// Everything the HTTP adapter needs from the node.
@@ -41,6 +41,19 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         session: &Session,
         request: PlaceOrderRequest,
+        idempotency_key: &str,
+    ) -> Result<OrderResult, ApiError>;
+    async fn modify_order(
+        &self,
+        session: &Session,
+        order_id: OrderId,
+        request: ModifyOrderRequest,
+        idempotency_key: &str,
+    ) -> Result<OrderResult, ApiError>;
+    async fn cancel_order(
+        &self,
+        session: &Session,
+        order_id: OrderId,
         idempotency_key: &str,
     ) -> Result<OrderResult, ApiError>;
     async fn close_position(

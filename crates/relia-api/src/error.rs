@@ -59,7 +59,7 @@ impl ApiError {
 pub fn message_for_code(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::InvalidArgument => "Check the request and try again.",
-        ErrorCode::UnsupportedOrderType => "Only market orders are supported.",
+        ErrorCode::UnsupportedOrderType => "Order type is not supported.",
         ErrorCode::VolumeBelowMin => "Quantity is below the minimum for this symbol.",
         ErrorCode::VolumeAboveMax => "Quantity is above the maximum for this symbol.",
         ErrorCode::VolumeStep => "Quantity must follow the symbol step.",
@@ -98,6 +98,8 @@ pub fn message_for_code(code: ErrorCode) -> &'static str {
         ErrorCode::DuplicateCommand => "Command was already applied.",
         ErrorCode::QuoteGap => "Quote stream gap.",
         ErrorCode::ReconcileMismatch => "Reconciliation mismatch.",
+        ErrorCode::OrderTooClose => "Price is too close to the current market.",
+        ErrorCode::OrderFrozen => "Order is within the freeze level and cannot be changed.",
     }
 }
 

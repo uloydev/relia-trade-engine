@@ -47,6 +47,8 @@ pub enum ErrorCode {
     DuplicateCommand,
     QuoteGap,
     ReconcileMismatch,
+    OrderTooClose,
+    OrderFrozen,
 }
 
 /// Whether a client may retry a failed request.
@@ -101,6 +103,8 @@ impl ErrorCode {
             Self::DuplicateCommand => "DUPLICATE_COMMAND",
             Self::QuoteGap => "QUOTE_GAP",
             Self::ReconcileMismatch => "RECONCILE_MISMATCH",
+            Self::OrderTooClose => "ORDER_TOO_CLOSE",
+            Self::OrderFrozen => "ORDER_FROZEN",
         }
     }
 
@@ -127,7 +131,9 @@ impl ErrorCode {
             | Self::OrderNotCancellable
             | Self::DuplicateOrderId
             | Self::IdempotencyConflict
-            | Self::PriceDeviation => 409,
+            | Self::PriceDeviation
+            | Self::OrderTooClose
+            | Self::OrderFrozen => 409,
             Self::Internal
             | Self::CorruptLog
             | Self::SnapshotFailed

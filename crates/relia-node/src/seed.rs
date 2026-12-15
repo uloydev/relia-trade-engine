@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use relia_core::{Side, SymbolSpec};
+use relia_core::{Side, SymbolSpec, TradingCalendar};
 use relia_types::{Money, Price, Qty, ShardId, SymbolId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -151,8 +151,10 @@ fn spec(
         contract_size,
         profit_currency: "USD".into(),
         margin_currency: "USD".into(),
-        trading_open: true,
+        calendar: TradingCalendar::daily_utc_247(),
         frozen: false,
+        stops_level_ticks: 0,
+        freeze_level_ticks: 0,
     }
 }
 

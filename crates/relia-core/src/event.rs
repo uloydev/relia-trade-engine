@@ -6,7 +6,9 @@ use relia_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::state::{AccountStatus, ChallengePhase, ChallengeRules, OrderType, RuleCode, Side};
+use crate::state::{
+    AccountStatus, ChallengePhase, ChallengeRules, OrderType, RuleCode, Side, TimeInForce,
+};
 
 /// Current event envelope version.
 pub const EVENT_VERSION: u16 = 1;
@@ -216,5 +218,14 @@ pub enum EventPayload {
     ChallengeReset {
         challenge_id: ChallengeId,
         new_phase: ChallengePhase,
+    },
+    OrderModified {
+        order_id: OrderId,
+        qty: Qty,
+        limit_price: Option<Price>,
+        stop_price: Option<Price>,
+        time_in_force: TimeInForce,
+        expires_at_micros: Option<u64>,
+        triggered: bool,
     },
 }
