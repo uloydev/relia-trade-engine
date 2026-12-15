@@ -221,9 +221,30 @@ dd {
   color: var(--muted);
 }
 
-.theme-toggle .seg.seg-active {
+.theme-toggle .seg.seg-active,
+.seg.seg-active {
   background: var(--surface-2);
   color: var(--text);
+}
+
+.protective-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 8px;
+}
+
+.order-type-toggle {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.tif-toggle {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.order-type-toggle .seg,
+.tif-toggle .seg {
+  padding: 0 4px;
+  font-size: 11px;
 }
 
 .seg + .seg {
@@ -686,6 +707,11 @@ dd {
 
 /* Tables */
 
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
 .data-table {
   width: 100%;
   border-collapse: collapse;
@@ -745,6 +771,27 @@ dd {
 
 .state-filled {
   color: var(--buy);
+}
+
+.state-pending {
+  color: var(--muted);
+}
+
+.triggered-tag {
+  margin-left: 6px;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.order-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.order-action-btn {
+  padding: 0 8px;
 }
 
 .state-rejected,
@@ -896,6 +943,22 @@ dd {
 .dialog-confirm {
   width: auto;
   min-width: 140px;
+}
+
+.dialog-modify {
+  width: min(560px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+.dialog-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 12px;
+}
+
+.input[type="datetime-local"] {
+  min-width: 0;
 }
 
 /* Responsive */
@@ -1054,6 +1117,14 @@ dd {
   .challenge-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
+  }
+
+  .dialog-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .order-actions {
+    flex-wrap: wrap;
   }
 
   .summary-value {

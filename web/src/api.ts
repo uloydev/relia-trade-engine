@@ -116,11 +116,30 @@ export function fetchOrders(token: string, accountId: number): Promise<OrderView
   return request<OrderView[]>(`/v1/accounts/${accountId}/orders`, { token });
 }
 
+export type OrderType = "market" | "limit" | "stop" | "stop_limit";
+export type TimeInForce = "gtc" | "day" | "gtd";
+
 export interface PlaceOrderInput {
   symbol: string;
   side: "buy" | "sell";
   qty: string;
-  order_type: "market";
+  order_type: OrderType;
+  limit_price?: string;
+  stop_price?: string;
+  time_in_force?: TimeInForce;
+  expires_at_micros?: number;
+  sl?: string;
+  tp?: string;
+}
+
+export interface ModifyOrderInput {
+  qty?: string;
+  limit_price?: string;
+  stop_price?: string;
+  time_in_force?: TimeInForce;
+  expires_at_micros?: number;
+  sl?: string;
+  tp?: string;
 }
 
 export function placeOrder(
@@ -138,11 +157,38 @@ export function placeOrder(
   });
 }
 
+export function modifyOrder(
+  token: string,
+  orderId: number,
+  input: ModifyOrderInput,
+  idempotencyKey: string,
+): Promise<OrderResult> {
+  return request<OrderResult>(`/v1/orders/${orderId}`, {
+    method: "PATCH",
+    token,
+    idempotencyKey,
+    body: input,
+  });
+}
+
+export function cancelOrder(
+  token: string,
+  orderId: number,
+  idempotencyKey: string,
+): Promise<OrderResult> {
+  return request<OrderResult>(`/v1/orders/${orderId}`, {
+    method: "DELETE",
+    token,
+    idempotencyKey,
+  });
+}
+
 export function closePosition(
   token: string,
   accountId: number,
   symbol: string,
   idempotencyKey: string,
+  qty?: string,
 ): Promise<OrderResult> {
   return request<OrderResult>(
     `/v1/accounts/${accountId}/positions/${encodeURIComponent(symbol)}/close`,
@@ -150,7 +196,7 @@ export function closePosition(
       method: "POST",
       token,
       idempotencyKey,
-      body: {},
+      body: qty ? { qty } : {},
     },
   );
 }

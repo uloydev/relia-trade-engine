@@ -10,6 +10,9 @@ export interface SymbolView {
   qty_step: string;
   contract_size: number;
   session_status: string;
+  next_session_close_micros: number | null;
+  stops_level_ticks: number;
+  freeze_level_ticks: number;
   frozen: boolean;
 }
 
@@ -50,6 +53,8 @@ export interface PositionView {
   mark_price: string;
   unrealized_pnl: string;
   required_margin: string;
+  stop_loss: string | null;
+  take_profit: string | null;
 }
 
 export interface OrderView {
@@ -61,7 +66,18 @@ export interface OrderView {
   order_type: string;
   qty: string;
   state: string;
+  limit_price: string | null;
+  stop_price: string | null;
+  time_in_force: string;
+  expires_at_micros: number | null;
+  triggered: boolean;
+  triggered_ts_micros: number | null;
+  updated_ts_micros: number | null;
   fill_price: string | null;
+  slippage: string | null;
+  sl: string | null;
+  tp: string | null;
+  parent_order_id: number | null;
   deal_id: number | null;
   reject_code: string | null;
   realized_pnl: string | null;

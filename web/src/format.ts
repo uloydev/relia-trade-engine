@@ -92,8 +92,53 @@ export function orderStateLabel(state: string): string {
     rejected: "Rejected",
     cancelled: "Cancelled",
     expired: "Expired",
+    pending: "Pending",
+    active: "Active",
   };
   return labels[state] ?? state;
+}
+
+export function orderTypeLabel(orderType: string): string {
+  const labels: Record<string, string> = {
+    market: "Market",
+    limit: "Limit",
+    stop: "Stop",
+    stop_limit: "Stop limit",
+  };
+  return labels[orderType] ?? orderType;
+}
+
+export function timeInForceLabel(timeInForce: string): string {
+  const labels: Record<string, string> = {
+    gtc: "GTC",
+    day: "Day",
+    gtd: "GTD",
+  };
+  return labels[timeInForce] ?? timeInForce;
+}
+
+export function formatExpiryMicros(micros: number): string {
+  const date = new Date(micros / 1000);
+  if (Number.isNaN(date.getTime())) return "--";
+  return `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+export function validatePrice(
+  value: string,
+  symbol: SymbolView,
+  required: boolean,
+  label: string,
+): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return required ? `Enter a ${label.toLowerCase()}.` : null;
+  const parsed = parseDecimal(trimmed, symbol.price_scale);
+  if (parsed === null) return `Enter a valid ${label.toLowerCase()}.`;
+  if (parsed <= 0n) return `${label} must be greater than zero.`;
+  const tick = parseDecimal(symbol.tick_size, symbol.price_scale);
+  if (tick === null || tick <= 0n || parsed % tick !== 0n) {
+    return `${label} must be a multiple of ${symbol.tick_size}.`;
+  }
+  return null;
 }
 
 export function sideLabel(side: string): string {
