@@ -1,0 +1,65 @@
+[server]
+bind = "127.0.0.1:8080"
+request_timeout_ms = 5000
+
+[engine]
+shard_id = 0
+tenant_mode = "single"
+quote_stale_after_ms = 2000
+
+[raft]
+node_id = 1
+voters = []
+sync = true
+
+[wal]
+dir = "data/wal"
+fsync = "strict"
+batch_max_records = 64
+batch_max_delay_us = 200
+
+[snapshot]
+dir = "data/snapshot"
+compression = "zstd"
+level = 3
+strategy = "stop_the_world"
+
+[audit]
+dir = "data/audit"
+mode = "async"
+max_lag_ms = 100
+retention_days = 1825
+
+[market_data]
+feed = "synthetic"
+bar_interval_s = 60
+fanout_buffer = 65536
+
+[risk]
+margin_call_level_pct = 100
+stop_out_level_pct = 50
+stop_out_policy = "largest_loss"
+nbp_enabled = true
+
+[limits]
+orders_per_sec = 20
+modifies_per_sec = 20
+max_open_orders_per_account = 1000
+
+[api]
+max_page_size = 500
+cors_origins = []
+
+[perf]
+pin_cores = false
+mlock = false
+hugepages = false
+busy_poll_us = 0
+
+[logging]
+level = "debug"
+format = "pretty"
+
+[metrics]
+bind = "127.0.0.1:9090"
+path = "/metrics"

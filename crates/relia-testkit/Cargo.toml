@@ -1,0 +1,17 @@
+[package]
+name = "relia-testkit"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Reference model, golden-stream harness, and test fakes"
+
+[lints]
+workspace = true
+
+[dependencies]
+relia-types = { path = "../relia-types" }
+relia-core = { path = "../relia-core" }
+postcard = { version = "1.2", features = ["use-std"] }
+blake3 = "1"
+serde = { version = "1.0", features = ["derive"] }

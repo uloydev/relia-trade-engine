@@ -1,0 +1,700 @@
+openapi: 3.0.3
+info:
+  title: Relia Trade Engine API
+  version: 1.0.0
+  description: |
+    MVP Web API (subset of the five-API suite). Money, price, and quantity are decimal
+    strings in major units (never JSON floats). Mutating requests require Idempotency-Key.
+servers:
+  - url: http://localhost:8080
+    description: Local development
+security:
+  - bearerAuth: []
+
+tags:
+  - name: auth
+  - name: trading
+  - name: accounts
+  - name: admin
+  - name: reference
+  - name: system
+
+paths:
+  /healthz:
+    get:
+      tags: [system]
+      summary: Liveness probe
+      security: []
+      responses:
+        '200':
+          description: Alive
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+
+  /v1/auth/login:
+    post:
+      tags: [auth]
+      summary: Exchange credentials for a bearer token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Token issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/orders:
+    post:
+      tags: [trading]
+      summary: Place an order
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderRequest'
+      responses:
+        '201':
+          description: Order accepted and committed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          $ref: '#/components/responses/PaymentRequired'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /v1/accounts/{accountId}:
+    get:
+      tags: [accounts]
+      summary: Account balances and margin
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+      responses:
+        '200':
+          description: Account state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/accounts/{accountId}/positions:
+    get:
+      tags: [accounts]
+      summary: Open positions
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+      responses:
+        '200':
+          description: Positions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Position'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/accounts/{accountId}/orders:
+    get:
+      tags: [accounts]
+      summary: Orders for an account
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+        - name: state
+          in: query
+          schema:
+            $ref: '#/components/schemas/OrderState'
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+        - name: cursor
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Orders
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Order'
+                  next_cursor:
+                    type: string
+                    nullable: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/admin/accounts/{accountId}/deposit:
+    post:
+      tags: [admin]
+      summary: Post a deposit to the ledger
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DepositRequest'
+      responses:
+        '201':
+          description: Deposit posted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BalanceResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /v1/admin/accounts/{accountId}/withdraw:
+    post:
+      tags: [admin]
+      summary: Post a withdrawal to the ledger
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WithdrawRequest'
+      responses:
+        '201':
+          description: Withdrawal posted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BalanceResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          $ref: '#/components/responses/PaymentRequired'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/symbols:
+    get:
+      tags: [reference]
+      summary: Enabled symbols and contract specs
+      responses:
+        '200':
+          description: Symbols
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Symbol'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/quotes:
+    get:
+      tags: [reference]
+      summary: Latest quotes for symbols
+      parameters:
+        - name: symbols
+          in: query
+          required: true
+          description: Comma-separated symbol names, maximum 50.
+          schema:
+            type: string
+            example: EURUSD,GBPUSD
+      responses:
+        '200':
+          description: Quotes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuotesResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/accounts/{accountId}/positions/{symbol}/close:
+    post:
+      tags: [trading]
+      summary: Close a netting position
+      parameters:
+        - $ref: '#/components/parameters/AccountId'
+        - name: symbol
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClosePositionRequest'
+      responses:
+        '200':
+          description: Position closed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CloseResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    AccountId:
+      name: accountId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Missing or invalid credentials
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: Insufficient scope or wrong tenant
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    PaymentRequired:
+      description: Insufficient free margin
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: State conflict or duplicate idempotency key
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    RateLimited:
+      description: Rate limit exceeded
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unavailable:
+      description: Service unavailable or not leader
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    Decimal:
+      type: string
+      description: Decimal string in major units, max 8 fractional digits.
+      pattern: '^-?[0-9]+(\.[0-9]{1,8})?$'
+      example: "1.23456"
+
+    Currency:
+      type: string
+      pattern: '^[A-Z]{3}$'
+      example: USD
+
+    Side:
+      type: string
+      enum: [buy, sell]
+
+    OrderType:
+      type: string
+      enum: [market, limit, stop, stop_limit]
+
+    OrderState:
+      type: string
+      enum:
+        - received
+        - validated
+        - accepted
+        - partially_filled
+        - filled
+        - cancelled
+        - expired
+        - rejected
+
+    LoginRequest:
+      type: object
+      required: [login, password]
+      additionalProperties: false
+      properties:
+        login:
+          type: string
+          maxLength: 128
+        password:
+          type: string
+          format: password
+          maxLength: 256
+
+    LoginResponse:
+      type: object
+      required: [token, expires_at, accounts]
+      properties:
+        token:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        accounts:
+          type: array
+          items:
+            type: object
+            required: [account_id, currency]
+            properties:
+              account_id:
+                type: string
+                format: uuid
+              currency:
+                $ref: '#/components/schemas/Currency'
+
+    Quote:
+      type: object
+      required: [symbol, bid, ask, ts, seq, stale]
+      properties:
+        symbol:
+          type: string
+        bid:
+          $ref: '#/components/schemas/Decimal'
+        ask:
+          $ref: '#/components/schemas/Decimal'
+        change_pct:
+          $ref: '#/components/schemas/Decimal'
+        ts:
+          type: string
+          format: date-time
+        seq:
+          type: integer
+          format: int64
+        stale:
+          type: boolean
+
+    QuotesResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Quote'
+
+    ClosePositionRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        qty:
+          $ref: '#/components/schemas/Decimal'
+          description: Quantity to close. Omit or null to close the full position.
+
+    CloseResult:
+      type: object
+      required: [symbol, closed_qty, fill_price, realized_pnl, seq]
+      properties:
+        symbol:
+          type: string
+        closed_qty:
+          $ref: '#/components/schemas/Decimal'
+        fill_price:
+          $ref: '#/components/schemas/Decimal'
+        realized_pnl:
+          $ref: '#/components/schemas/Decimal'
+        seq:
+          type: integer
+          format: int64
+
+    OrderRequest:
+      type: object
+      required: [client_order_id, symbol, side, type, qty]
+      additionalProperties: false
+      properties:
+        client_order_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        symbol:
+          type: string
+          example: EURUSD
+        side:
+          $ref: '#/components/schemas/Side'
+        type:
+          $ref: '#/components/schemas/OrderType'
+        qty:
+          $ref: '#/components/schemas/Decimal'
+        limit_price:
+          $ref: '#/components/schemas/Decimal'
+        stop_price:
+          $ref: '#/components/schemas/Decimal'
+        sl:
+          $ref: '#/components/schemas/Decimal'
+        tp:
+          $ref: '#/components/schemas/Decimal'
+
+    Order:
+      type: object
+      required: [order_id, account_id, symbol, side, type, qty, state, seq]
+      properties:
+        order_id:
+          type: integer
+          format: int64
+        account_id:
+          type: string
+          format: uuid
+        symbol:
+          type: string
+        client_order_id:
+          type: string
+        side:
+          $ref: '#/components/schemas/Side'
+        type:
+          $ref: '#/components/schemas/OrderType'
+        qty:
+          $ref: '#/components/schemas/Decimal'
+        filled_qty:
+          $ref: '#/components/schemas/Decimal'
+        avg_fill_price:
+          $ref: '#/components/schemas/Decimal'
+        state:
+          $ref: '#/components/schemas/OrderState'
+        reject_reason:
+          type: string
+          nullable: true
+        seq:
+          type: integer
+          format: int64
+
+    Account:
+      type: object
+      required: [account_id, currency, balance, equity, used_margin, free_margin, leverage, status]
+      properties:
+        account_id:
+          type: string
+          format: uuid
+        currency:
+          $ref: '#/components/schemas/Currency'
+        balance:
+          $ref: '#/components/schemas/Decimal'
+        credit:
+          $ref: '#/components/schemas/Decimal'
+        equity:
+          $ref: '#/components/schemas/Decimal'
+        used_margin:
+          $ref: '#/components/schemas/Decimal'
+        free_margin:
+          $ref: '#/components/schemas/Decimal'
+        margin_level:
+          type: string
+          nullable: true
+          description: Percent; null when used_margin is zero.
+        leverage:
+          type: integer
+          minimum: 1
+        status:
+          type: string
+          enum: [active, margin_call, stop_out, suspended, closed]
+        seq:
+          type: integer
+          format: int64
+
+    Position:
+      type: object
+      required: [symbol, side, qty, entry_price, unrealized_pnl, seq]
+      properties:
+        symbol:
+          type: string
+        side:
+          $ref: '#/components/schemas/Side'
+        qty:
+          $ref: '#/components/schemas/Decimal'
+        entry_price:
+          $ref: '#/components/schemas/Decimal'
+        unrealized_pnl:
+          $ref: '#/components/schemas/Decimal'
+        seq:
+          type: integer
+          format: int64
+
+    DepositRequest:
+      type: object
+      required: [amount, currency]
+      additionalProperties: false
+      properties:
+        amount:
+          $ref: '#/components/schemas/Decimal'
+        currency:
+          $ref: '#/components/schemas/Currency'
+        reference:
+          type: string
+          maxLength: 128
+
+    WithdrawRequest:
+      type: object
+      required: [amount, currency]
+      additionalProperties: false
+      properties:
+        amount:
+          $ref: '#/components/schemas/Decimal'
+        currency:
+          $ref: '#/components/schemas/Currency'
+        reference:
+          type: string
+          maxLength: 128
+
+    BalanceResult:
+      type: object
+      required: [balance, seq]
+      properties:
+        balance:
+          $ref: '#/components/schemas/Decimal'
+        seq:
+          type: integer
+          format: int64
+
+    Symbol:
+      type: object
+      required: [symbol, asset_class, price_scale, qty_scale, min_qty, max_qty, qty_step, enabled]
+      properties:
+        symbol:
+          type: string
+        asset_class:
+          type: string
+          enum: [fx, index, commodity, crypto, future]
+        price_scale:
+          type: integer
+          minimum: 0
+          maximum: 8
+        qty_scale:
+          type: integer
+          minimum: 0
+          maximum: 8
+        min_qty:
+          $ref: '#/components/schemas/Decimal'
+        max_qty:
+          $ref: '#/components/schemas/Decimal'
+        qty_step:
+          $ref: '#/components/schemas/Decimal'
+        enabled:
+          type: boolean
+
+    Error:
+      type: object
+      required: [code, message, request_id, retryable]
+      properties:
+        code:
+          type: string
+          example: NO_MONEY
+        message:
+          type: string
+        request_id:
+          type: string
+        retryable:
+          type: boolean
+        details:
+          type: object
+          additionalProperties: true

@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/relia-types",
+    "crates/relia-core",
+    "crates/relia-store",
+    "crates/relia-api",
+    "crates/relia-node",
+    "crates/relia-testkit",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
+strip = "debuginfo"
+
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = 1

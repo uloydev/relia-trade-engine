@@ -1,0 +1,1 @@
+//! relia-store crate skeleton.

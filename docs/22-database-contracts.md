@@ -1,0 +1,569 @@
+# 22 — Database & Storage Contracts
+
+Two stores, two contracts, one rule: **the engine never writes SQL**.
+
+| Store | Role | Authority |
+| --- | --- | --- |
+| Raft WAL + snapshots | command log, engine state | **authoritative** |
+| Audit journal | hash-chained event record | derived, tamper-evident |
+| PostgreSQL | control plane + read projections | **derived / rebuildable** |
+
+Postgres is **never** in the order path. Projections are rebuilt from events; the engine does not
+block on the database. Any table marked `-- projection` may be truncated and rebuilt.
+
+---
+
+## 1. Encoding contract (all stores)
+
+| Concept | Encoding | Rule |
+| --- | --- | --- |
+| Money / price / qty | `BIGINT` minor units | scale declared per symbol/currency; no floats anywhere |
+| API JSON amounts | decimal **strings** (`"1.23456"`) | never JSON numbers for money |
+| Currency | `CHAR(3)` ISO 4217 | uppercase |
+| Time (SQL) | `TIMESTAMPTZ` | UTC |
+| Time (engine) | `u64` microseconds from epoch | monotonic-backed |
+| IDs (engine) | `BIGINT` per-shard counters | deterministic |
+| IDs (control plane) | `UUID` | random allowed outside engine |
+| Ordering | `seq BIGINT` | gap-free per shard; never use time to order |
+| Booleans | `BOOLEAN` | no 0/1 magic |
+| Enumerations | `TEXT` + `CHECK` | avoids painful PG enum migrations |
+
+Scale metadata lives on `symbols` (`price_scale`, `qty_scale`) and per account currency
+(`money_scale`, default 2 for USD).
+
+---
+
+## 2. PostgreSQL — control plane and projections
+
+### 2.1 Tenancy and identity
+
+```sql
+CREATE TABLE tenants (
+  id            UUID PRIMARY KEY,
+  engine_tenant_id INTEGER NOT NULL UNIQUE,   -- compact id used by the engine
+  code          TEXT NOT NULL UNIQUE,
+  name          TEXT NOT NULL,
+  status        TEXT NOT NULL DEFAULT 'active'
+                CHECK (status IN ('active','suspended','archived')),
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE client_groups (
+  id              UUID PRIMARY KEY,
+  tenant_id       UUID NOT NULL REFERENCES tenants(id),
+  name            TEXT NOT NULL,
+  leverage        INTEGER NOT NULL CHECK (leverage > 0),
+  margin_model    TEXT NOT NULL DEFAULT 'fixed'
+                  CHECK (margin_model IN ('fixed','tiered','spread')),
+  spread_markup_bps INTEGER NOT NULL DEFAULT 0 CHECK (spread_markup_bps >= 0),
+  commission      JSONB NOT NULL DEFAULT '{}'::jsonb,
+  swap_profile    JSONB NOT NULL DEFAULT '{}'::jsonb,
+  execution_profile TEXT NOT NULL DEFAULT 'instant',
+  enabled         BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id, name)
+);
+
+CREATE TABLE users (
+  id            UUID PRIMARY KEY,
+  tenant_id     UUID NOT NULL REFERENCES tenants(id),
+  login         TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  role          TEXT NOT NULL
+                CHECK (role IN ('client','investor','dealer','manager','tenant_admin')),
+  totp_secret   TEXT,
+  status        TEXT NOT NULL DEFAULT 'active'
+                CHECK (status IN ('active','locked','disabled')),
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (tenant_id, login)
+);
+```
+
+### 2.2 Accounts and engine mapping
+
+```sql
+CREATE TABLE accounts (
+  id             UUID PRIMARY KEY,
+  tenant_id      UUID NOT NULL REFERENCES tenants(id),
+  group_id       UUID NOT NULL REFERENCES client_groups(id),
+  user_id        UUID REFERENCES users(id),
+  currency       CHAR(3) NOT NULL,
+  money_scale    SMALLINT NOT NULL DEFAULT 2 CHECK (money_scale BETWEEN 0 AND 8),
+  leverage       INTEGER NOT NULL CHECK (leverage > 0),
+  status         TEXT NOT NULL DEFAULT 'active'
+                 CHECK (status IN ('active','margin_call','stop_out','suspended','closed')),
+  -- cached projection of the engine ledger; authoritative value is in the engine
+  balance_minor  BIGINT NOT NULL DEFAULT 0,
+  credit_minor   BIGINT NOT NULL DEFAULT 0,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE account_engine_map (
+  account_id        UUID PRIMARY KEY REFERENCES accounts(id),
+  shard_id          INTEGER NOT NULL CHECK (shard_id >= 0),
+  engine_account_id BIGINT NOT NULL,
+  UNIQUE (shard_id, engine_account_id)
+);
+```
+
+### 2.3 Symbols registry (projection of the versioned registry)
+
+```sql
+CREATE TABLE symbols (
+  symbol_id      BIGINT PRIMARY KEY,
+  asset_class    TEXT NOT NULL
+                 CHECK (asset_class IN ('fx','index','commodity','crypto','future')),
+  name           TEXT NOT NULL UNIQUE,
+  price_scale    SMALLINT NOT NULL CHECK (price_scale BETWEEN 0 AND 8),
+  qty_scale      SMALLINT NOT NULL CHECK (qty_scale BETWEEN 0 AND 8),
+  tick_size_minor BIGINT NOT NULL CHECK (tick_size_minor > 0),
+  contract_size  BIGINT NOT NULL CHECK (contract_size > 0),
+  min_qty_minor  BIGINT NOT NULL,
+  max_qty_minor  BIGINT NOT NULL,
+  qty_step_minor BIGINT NOT NULL CHECK (qty_step_minor > 0),
+  profit_ccy     CHAR(3) NOT NULL,
+  margin_ccy     CHAR(3) NOT NULL,
+  margin_model   TEXT NOT NULL DEFAULT 'fixed',
+  sessions       JSONB NOT NULL DEFAULT '{}'::jsonb,
+  version        INTEGER NOT NULL DEFAULT 1,
+  effective_from TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (min_qty_minor <= max_qty_minor)
+);
+
+CREATE TABLE symbol_overrides (               -- per-tenant naming/spread
+  tenant_id        UUID NOT NULL REFERENCES tenants(id),
+  symbol_id        BIGINT NOT NULL REFERENCES symbols(symbol_id),
+  display_name     TEXT NOT NULL,
+  spread_markup_bps INTEGER NOT NULL DEFAULT 0 CHECK (spread_markup_bps >= 0),
+  enabled          BOOLEAN NOT NULL DEFAULT TRUE,
+  PRIMARY KEY (tenant_id, symbol_id)
+);
+```
+
+### 2.4 Trading projections
+
+```sql
+CREATE TABLE orders (                         -- projection
+  order_id             BIGINT PRIMARY KEY,
+  tenant_id            UUID NOT NULL,
+  account_id           UUID NOT NULL,
+  symbol_id            BIGINT NOT NULL,
+  client_order_id      TEXT NOT NULL,
+  side                 TEXT NOT NULL CHECK (side IN ('buy','sell')),
+  order_type           TEXT NOT NULL
+                       CHECK (order_type IN ('market','limit','stop','stop_limit')),
+  qty_minor            BIGINT NOT NULL CHECK (qty_minor > 0),
+  limit_price_minor    BIGINT,
+  state                TEXT NOT NULL
+                       CHECK (state IN ('received','validated','accepted','partially_filled',
+                                        'filled','cancelled','expired','rejected')),
+  filled_qty_minor     BIGINT NOT NULL DEFAULT 0 CHECK (filled_qty_minor >= 0),
+  avg_fill_price_minor BIGINT,
+  reject_reason        TEXT,
+  created_seq          BIGINT NOT NULL,
+  updated_seq          BIGINT NOT NULL,
+  created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (account_id, client_order_id),
+  CHECK (filled_qty_minor <= qty_minor)
+);
+
+CREATE INDEX orders_by_account_state ON orders (tenant_id, account_id, state);
+CREATE INDEX orders_by_symbol_seq    ON orders (symbol_id, created_seq);
+
+CREATE TABLE deals (                          -- projection, append-only
+  deal_id            BIGINT PRIMARY KEY,
+  order_id           BIGINT NOT NULL,
+  tenant_id          UUID NOT NULL,
+  account_id         UUID NOT NULL,
+  symbol_id          BIGINT NOT NULL,
+  side               TEXT NOT NULL CHECK (side IN ('buy','sell')),
+  qty_minor          BIGINT NOT NULL CHECK (qty_minor > 0),
+  price_minor        BIGINT NOT NULL,
+  commission_minor   BIGINT NOT NULL DEFAULT 0,
+  realized_pnl_minor BIGINT NOT NULL DEFAULT 0,
+  executed_seq       BIGINT NOT NULL,
+  executed_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX deals_by_account_seq ON deals (tenant_id, account_id, executed_seq);
+
+CREATE TABLE positions (                      -- projection, current netting state
+  tenant_id            UUID NOT NULL,
+  account_id           UUID NOT NULL,
+  symbol_id            BIGINT NOT NULL,
+  qty_minor            BIGINT NOT NULL,        -- signed: long > 0, short < 0
+  entry_price_minor    BIGINT NOT NULL,
+  unrealized_pnl_minor BIGINT NOT NULL DEFAULT 0,
+  updated_seq          BIGINT NOT NULL,
+  updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (account_id, symbol_id)
+);
+```
+
+### 2.5 Ledger (append-only projection) and balances
+
+```sql
+CREATE TABLE ledger_entries (
+  ledger_id       BIGINT PRIMARY KEY,
+  txn_id          UUID NOT NULL,              -- UUIDv8 derived from (shard_id, seq)
+  tenant_id       UUID NOT NULL,
+  account_id      UUID NOT NULL,
+  entry_type      TEXT NOT NULL
+                  CHECK (entry_type IN ('deposit','withdrawal','adjustment','commission',
+                                        'swap','realized_pnl','nbp_writeoff','ib_rebate',
+                                        'chargeback','subscription')),
+  currency        CHAR(3) NOT NULL,
+  debit_minor     BIGINT NOT NULL DEFAULT 0 CHECK (debit_minor >= 0),
+  credit_minor    BIGINT NOT NULL DEFAULT 0 CHECK (credit_minor >= 0),
+  idempotency_key TEXT NOT NULL,
+  engine_seq      BIGINT NOT NULL,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- exactly one side per leg
+  CHECK ((debit_minor = 0) <> (credit_minor = 0)),
+  UNIQUE (account_id, idempotency_key, entry_type)
+);
+
+CREATE INDEX ledger_by_account_seq ON ledger_entries (tenant_id, account_id, engine_seq);
+
+CREATE TABLE balance_snapshots (              -- projection for fast reads
+  account_id        UUID NOT NULL,
+  as_of_seq         BIGINT NOT NULL,
+  currency          CHAR(3) NOT NULL,
+  balance_minor     BIGINT NOT NULL,
+  credit_minor      BIGINT NOT NULL,
+  equity_minor      BIGINT NOT NULL,
+  used_margin_minor BIGINT NOT NULL,
+  free_margin_minor BIGINT NOT NULL,
+  margin_level_bps  INTEGER,                  -- NULL = infinite (no used margin)
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (account_id, as_of_seq)
+);
+```
+
+Append-only enforcement (run once, outside migrations):
+
+```sql
+REVOKE UPDATE, DELETE ON ledger_entries, deals FROM PUBLIC;
+```
+
+### 2.6 Prop-firm challenges
+
+```sql
+CREATE TABLE challenges (
+  id                    UUID PRIMARY KEY,
+  tenant_id             UUID NOT NULL,
+  account_id            UUID NOT NULL,
+  phase                 SMALLINT NOT NULL DEFAULT 1 CHECK (phase BETWEEN 1 AND 3),
+  status                TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','passed','failed','reset')),
+  initial_balance_minor BIGINT NOT NULL,
+  profit_target_minor   BIGINT NOT NULL,
+  max_daily_loss_minor  BIGINT NOT NULL,
+  max_drawdown_minor    BIGINT NOT NULL,
+  consistency_bps       INTEGER NOT NULL DEFAULT 0,
+  started_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  ended_at              TIMESTAMPTZ
+);
+
+CREATE TABLE challenge_rule_events (          -- append-only
+  id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  challenge_id   UUID NOT NULL REFERENCES challenges(id),
+  rule_code      TEXT NOT NULL
+                 CHECK (rule_code IN ('profit_target','daily_loss','max_drawdown',
+                                      'consistency','min_days','phase')),
+  observed_minor BIGINT,
+  limit_minor    BIGINT,
+  violated       BOOLEAN NOT NULL,
+  engine_seq     BIGINT NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX challenge_rules_by_challenge ON challenge_rule_events (challenge_id, created_at);
+```
+
+### 2.7 Payments and subscriptions
+
+```sql
+CREATE TABLE payment_intents (
+  id              UUID PRIMARY KEY,
+  tenant_id       UUID NOT NULL,
+  account_id      UUID NOT NULL,
+  direction       TEXT NOT NULL CHECK (direction IN ('deposit','withdrawal')),
+  amount_minor    BIGINT NOT NULL CHECK (amount_minor > 0),
+  currency        CHAR(3) NOT NULL,
+  psp             TEXT NOT NULL,
+  psp_ref         TEXT,
+  status          TEXT NOT NULL DEFAULT 'requested'
+                  CHECK (status IN ('requested','approved','paid','failed','cancelled','chargeback')),
+  idempotency_key TEXT NOT NULL UNIQUE,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE psp_events (                     -- raw webhook log, idempotent
+  id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  psp          TEXT NOT NULL,
+  event_id     TEXT NOT NULL,
+  payload      JSONB NOT NULL,
+  received_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  processed_at TIMESTAMPTZ,
+  UNIQUE (psp, event_id)
+);
+
+CREATE TABLE subscriptions (
+  id             UUID PRIMARY KEY,
+  tenant_id      UUID NOT NULL,
+  account_id     UUID NOT NULL,
+  plan_code      TEXT NOT NULL,
+  status         TEXT NOT NULL DEFAULT 'active'
+                 CHECK (status IN ('active','past_due','revoked','cancelled')),
+  price_minor    BIGINT NOT NULL,
+  currency       CHAR(3) NOT NULL,
+  period         TEXT NOT NULL CHECK (period IN ('monthly','annual')),
+  next_charge_at TIMESTAMPTZ,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE entitlements (
+  tenant_id          UUID NOT NULL,
+  account_id         UUID NOT NULL,
+  entitlement_code   TEXT NOT NULL,            -- e.g. L2_exchange_data, research_feed, VIP
+  source_subscription UUID REFERENCES subscriptions(id),
+  granted_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  revoked_at         TIMESTAMPTZ,
+  PRIMARY KEY (account_id, entitlement_code)
+);
+```
+
+### 2.8 Audit index, outbox, idempotency, projection state
+
+```sql
+CREATE TABLE audit_index (                    -- pointers into the WORM journal
+  shard_id   INTEGER NOT NULL,
+  seq        BIGINT NOT NULL,
+  event_type TEXT NOT NULL,
+  hash       BYTEA NOT NULL,                  -- H(prev_hash || record)
+  prev_hash  BYTEA,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (shard_id, seq)
+);
+
+CREATE TABLE outbox (                         -- transactional outbox for SQL/CDC export
+  id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  aggregate_type TEXT NOT NULL,
+  aggregate_id   TEXT NOT NULL,
+  event_type     TEXT NOT NULL,
+  payload        JSONB NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  published_at   TIMESTAMPTZ
+);
+CREATE INDEX outbox_unpublished ON outbox (id) WHERE published_at IS NULL;
+
+CREATE TABLE idempotency_keys (               -- control-plane command dedup
+  scope      TEXT NOT NULL,                   -- e.g. 'deposit:account:<uuid>'
+  key        TEXT NOT NULL,
+  result     JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (scope, key)
+);
+
+CREATE TABLE projection_state (               -- how far each read model has consumed
+  projection   TEXT PRIMARY KEY,
+  last_seq     BIGINT NOT NULL,
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+### 2.9 ER diagram
+
+```mermaid
+erDiagram
+  TENANTS ||--o{ CLIENT_GROUPS : has
+  TENANTS ||--o{ USERS : has
+  TENANTS ||--o{ ACCOUNTS : has
+  CLIENT_GROUPS ||--o{ ACCOUNTS : groups
+  USERS ||--o{ ACCOUNTS : owns
+  ACCOUNTS ||--|| ACCOUNT_ENGINE_MAP : maps
+  ACCOUNTS ||--o{ ORDERS : places
+  ORDERS ||--o{ DEALS : fills
+  ACCOUNTS ||--o{ POSITIONS : holds
+  ACCOUNTS ||--o{ LEDGER_ENTRIES : posts
+  ACCOUNTS ||--o{ BALANCE_SNAPSHOTS : snapshots
+  ACCOUNTS ||--o{ CHALLENGES : runs
+  CHALLENGES ||--o{ CHALLENGE_RULE_EVENTS : emits
+  ACCOUNTS ||--o{ PAYMENT_INTENTS : pays
+  ACCOUNTS ||--o{ SUBSCRIPTIONS : subscribes
+  SUBSCRIPTIONS ||--o{ ENTITLEMENTS : grants
+  SYMBOLS ||--o{ ORDERS : traded
+  SYMBOLS ||--o{ DEALS : traded
+  SYMBOLS ||--o{ POSITIONS : held
+  TENANTS ||--o{ SYMBOL_OVERRIDES : names
+  SYMBOLS ||--o{ SYMBOL_OVERRIDES : overrides
+```
+
+### 2.10 Tenant isolation (RLS, optional but recommended)
+
+```sql
+ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
+CREATE POLICY accounts_tenant_isolation ON accounts
+  USING (tenant_id = current_setting('relia.tenant_id')::uuid);
+```
+
+The gateway sets `relia.tenant_id` per transaction. Engine tables are shard-local, not RLS.
+
+### 2.11 Projection rules
+
+- Every `-- projection` table is rebuilt by replaying events from `seq 0` or from a snapshot.
+- `projection_state.last_seq` must equal the engine's applied seq before serving reads
+  (readiness gate). A lagging projection serves stale reads with an explicit `stale=true`.
+- Projections never write back to the engine. Control-plane actions become **commands**, not SQL.
+
+---
+
+## 3. Engine storage contracts
+
+### 3.1 WAL file and frame
+
+File header (16 bytes), little-endian:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | magic `0x52454C31` (`REL1`) |
+| 4 | 2 | format version |
+| 6 | 2 | shard id |
+| 8 | 4 | reserved (0) |
+| 12 | 4 | header CRC32C |
+
+Frame:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | payload length `u32` |
+| 4 | 8 | `seq u64` |
+| 12 | 8 | `term u64` |
+| 20 | 2 | record type `u16` (1=command, 2=noop, 3=membership, 4=snapshot-marker) |
+| 22 | N | payload (canonical JSON/CBOR) |
+| 22+N | 4 | CRC32C over bytes `[4 .. 22+N]` |
+
+Rules: append-only; fsync before ack (strict default); a torn tail (short frame or bad CRC at
+EOF) is discarded and logged; a CRC mismatch **not** at the tail is `CORRUPT_LOG` (hard fail).
+
+### 3.2 Command envelope (payload of a log frame)
+
+```json
+{
+  "v": 1,
+  "command_id": "0b6f5c1e-9f0a-4c2d-9b7a-2f1c3d4e5f60",
+  "idempotency_key": "acct:42:order:0007",
+  "tenant_id": 1,
+  "shard_id": 0,
+  "account_id": 42,
+  "type": "PlaceOrder",
+  "issued_at_micros": 0,
+  "payload": {
+    "client_order_id": "c-0007",
+    "symbol_id": 1001,
+    "side": "buy",
+    "order_type": "market",
+    "qty_minor": 100000000,
+    "limit_price_minor": null
+  }
+}
+```
+
+`issued_at_micros` is informational only; ordering is `seq`. `idempotency_key` is required for
+every mutating command.
+
+### 3.3 Event envelope (audit journal record)
+
+```json
+{
+  "v": 1,
+  "seq": 9001,
+  "shard_id": 0,
+  "term": 7,
+  "ts_micros": 1734268800123456,
+  "type": "OrderFilled",
+  "causation_id": "0b6f5c1e-9f0a-4c2d-9b7a-2f1c3d4e5f60",
+  "payload": {
+    "order_id": 10077,
+    "account_id": 42,
+    "symbol_id": 1001,
+    "side": "buy",
+    "qty_minor": 100000000,
+    "price_minor": 110005000,
+    "commission_minor": 0
+  },
+  "prev_hash": "blake3:...",
+  "hash": "blake3:..."
+}
+```
+
+`hash = BLAKE3(prev_hash || canonical_json(record_without_hash))`. The chain is per shard.
+
+### 3.4 Snapshot manifest
+
+```json
+{
+  "v": 1,
+  "shard_id": 0,
+  "schema_version": 3,
+  "last_applied_seq": 9000,
+  "last_log_index": 9123,
+  "last_log_term": 7,
+  "quote_seqs": { "1001": 884421, "1002": 55120 },
+  "state_hash": "blake3:...",
+  "created_at_micros": 1734268800000000,
+  "compression": "zstd",
+  "body_checksum": "crc32c:..."
+}
+```
+
+`quote_seqs` pins the last consumed market-data sequence per symbol; replay continues from there
+so tick-driven state (floating P/L, stop-outs) reproduces exactly.
+
+### 3.5 State hash
+
+- Canonical encoding: deterministic byte order, sorted map keys, integers only, no floats,
+  no locale, no timestamps not in the event stream.
+- Hash: BLAKE3 over the canonical bytes.
+- Every snapshot records `state_hash`; nodes in the same term with the same applied seq must
+  match. A mismatch is P1 (`engine_state_hash_mismatch_total`), never silently reconciled.
+
+### 3.6 Market-data quote stream contract
+
+Separate durable, per-symbol sequenced stream (not Raft):
+
+| Field | Type |
+| --- | --- |
+| `symbol_id` | `u32` |
+| `quote_seq` | `u64` per symbol |
+| `bid_minor`, `ask_minor` | `i64` fixed point |
+| `source_ts_micros` | `u64` |
+| `accepted` | bool (post spike filter) |
+| `crc32c` | `u32` |
+
+Recorded once, consumed by live and replay identically.
+
+---
+
+## 4. Migration and compatibility rules
+
+1. **Postgres:** versioned migrations (`migrations/NNNN_*.sql`), expand → backfill → contract.
+   Never drop/rename a column in the same release that stops writing it.
+2. **Events:** additive fields only within a version; a version bump requires an upcaster and a
+   replay test. Historical event meaning is never rewritten.
+3. **WAL:** format version in the file header; unknown major = refuse to open.
+4. **Snapshots:** `schema_version` gating; a node refuses to load a snapshot it cannot upcast.
+5. **openraft:** pinned minor; upgrade is an explicit bit with a cluster upgrade drill.
+6. **Projections:** every schema change ships with a rebuild test from `seq 0`.
+
+## 5. Contract tests (CI)
+
+- Ledger projection balances to zero per `txn_id` and per currency.
+- `projection_state.last_seq == engine applied seq` in e2e.
+- Rebuild-from-zero equals incremental projection (hash compare).
+- WAL frame round-trip + fuzz + torn-tail recovery.
+- Command/event JSON validates against the versioned schema.
+- Money columns: no `REAL`/`DOUBLE`/`NUMERIC` in money columns (lint query on catalog).

@@ -1,0 +1,42 @@
+[server]
+bind = "127.0.0.1:0"
+
+[engine]
+shard_id = 0
+tenant_mode = "single"
+
+[raft]
+node_id = 1
+voters = []
+sync = false
+
+[wal]
+dir = "tmp/test/wal"
+fsync = "batch"
+batch_max_records = 16
+batch_max_delay_us = 50
+
+[snapshot]
+dir = "tmp/test/snapshot"
+compression = "none"
+strategy = "stop_the_world"
+
+[audit]
+dir = "tmp/test/audit"
+mode = "async"
+max_lag_ms = 10
+
+[market_data]
+feed = "synthetic"
+
+[risk]
+margin_call_level_pct = 100
+stop_out_level_pct = 50
+nbp_enabled = true
+
+[logging]
+level = "warn"
+format = "json"
+
+[metrics]
+bind = "127.0.0.1:0"

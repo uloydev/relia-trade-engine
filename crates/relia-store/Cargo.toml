@@ -1,0 +1,22 @@
+[package]
+name = "relia-store"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "WAL, snapshots, and openraft storage adapters"
+
+[lints]
+workspace = true
+
+[dependencies]
+relia-types = { path = "../relia-types" }
+serde = { version = "1.0", features = ["derive"] }
+postcard = { version = "1.2", features = ["use-std"] }
+crc32c = "0.6"
+openraft = { version = "0.9", features = ["serde", "storage-v2"] }
+thiserror = "2.0"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

@@ -1,0 +1,45 @@
+# Staging profile. Secrets come from the environment / secret manager.
+
+[server]
+bind = "0.0.0.0:8080"
+tls_cert = "/etc/relia/tls/cert.pem"
+
+[engine]
+shard_id = 0
+tenant_mode = "single"
+quote_stale_after_ms = 2000
+
+[raft]
+node_id = 1
+voters = [1]
+sync = true
+
+[wal]
+dir = "/var/lib/relia/wal"
+fsync = "strict"
+batch_max_records = 128
+batch_max_delay_us = 200
+
+[snapshot]
+dir = "/var/lib/relia/snapshot"
+compression = "zstd"
+level = 3
+strategy = "stop_the_world"
+
+[audit]
+dir = "/var/lib/relia/audit"
+mode = "async"
+max_lag_ms = 100
+
+[market_data]
+feed = "fix"
+feed_url = "tcp://feed.staging.internal:9876"
+
+[risk]
+margin_call_level_pct = 100
+stop_out_level_pct = 50
+nbp_enabled = true
+
+[logging]
+level = "info"
+format = "json"

@@ -1,0 +1,80 @@
+# Production example. Copy to /etc/relia/node.toml and fill host-specific values.
+# Secrets (DB password, TLS key) come from the secret manager via RELIA_* env, never this file.
+
+[server]
+bind = "0.0.0.0:8080"
+tls_cert = "/etc/relia/tls/cert.pem"
+
+[engine]
+shard_id = 0
+tenant_mode = "single"
+quote_stale_after_ms = 2000
+
+[raft]
+node_id = 1
+voters = [1, 2, 3]
+election_timeout_ms = 1000
+heartbeat_ms = 100
+max_payload_entries = 256
+snapshot_after_entries = 100000
+snapshot_interval_s = 300
+log_dir = "/var/lib/relia/raft"
+sync = true
+
+[wal]
+dir = "/var/lib/relia/wal"
+fsync = "strict"
+batch_max_records = 128
+batch_max_delay_us = 200
+preallocate_bytes = 1073741824
+o_direct = false
+
+[snapshot]
+dir = "/var/lib/relia/snapshot"
+compression = "zstd"
+level = 3
+strategy = "stop_the_world"
+
+[audit]
+dir = "/var/lib/relia/audit"
+mode = "async"
+max_lag_ms = 100
+retention_days = 1825
+hash = "blake3"
+
+[market_data]
+feed = "fix"
+feed_url = "tcp://feed.internal:9876"
+bar_interval_s = 60
+fanout_buffer = 65536
+
+[risk]
+margin_call_level_pct = 100
+stop_out_level_pct = 50
+stop_out_policy = "fifo"
+nbp_enabled = true
+
+[limits]
+orders_per_sec = 20
+modifies_per_sec = 20
+max_open_orders_per_account = 1000
+
+[api]
+max_page_size = 500
+cors_origins = []
+
+[perf]
+pin_cores = true
+apply_core = 2
+feed_core = 3
+mlock = true
+hugepages = true
+busy_poll_us = 50
+
+[logging]
+level = "info"
+format = "json"
+
+[metrics]
+bind = "0.0.0.0:9090"
+path = "/metrics"

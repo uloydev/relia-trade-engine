@@ -1,0 +1,21 @@
+[package]
+name = "relia-api"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "HTTP/JSON adapters over the engine core"
+
+[lints]
+workspace = true
+
+[dependencies]
+relia-types = { path = "../relia-types" }
+axum = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
