@@ -548,7 +548,7 @@ every mutating command.
 {
   "v": 1,
   "shard_id": 0,
-  "schema_version": 5,
+  "schema_version": 6,
   "last_applied_seq": 9000,
   "last_log_index": 9123,
   "last_log_term": 7,
@@ -584,7 +584,10 @@ Separate durable, per-symbol sequenced stream (not Raft):
 | `accepted` | bool (post spike filter) |
 | `crc32c` | `u32` |
 
-Recorded once, consumed by live and replay identically.
+Recorded once, consumed by live and replay identically. Rejected ticks are counted and emit
+`TickRejected`; spike-held ticks may quarantine a symbol (`SymbolTradingHalted`) until confirming
+prices recover it (`SymbolTradingResumed`). Accepted quotes deterministically aggregate into
+one-minute OHLCV bars (`BarClosed`, volume = accepted tick count).
 
 ---
 
@@ -596,11 +599,14 @@ Recorded once, consumed by live and replay identically.
    replay test. Historical event meaning is never rewritten.
 3. **WAL:** format version in the file header; unknown major = refuse to open.
 4. **Snapshots:** `schema_version` gating; a node refuses to load a snapshot it cannot upcast.
-   Schema v4 added the deterministic `client_orders` duplicate-order index; schema v5 adds the
-   per-symbol `position_holders` index and replaces stored idempotency payloads with a 32-byte
-   BLAKE3 fingerprint of the canonical postcard `Command`. v1-v4 snapshots upcast by rebuilding
-   `pending_by_symbol`, `expiry_schedule`, `client_orders`, and `position_holders` from orders and
-   accounts and computing idempotency fingerprints from legacy stored commands.
+   Schema v4 added the deterministic `client_orders` duplicate-order index; schema v5 added the
+   per-symbol `position_holders` index and replaced stored idempotency payloads with a 32-byte
+   BLAKE3 fingerprint of the canonical postcard `Command`. Schema v6 adds conversion rates,
+   broker/group/account override layers, market spike/bar state, closed bars, and FX conversion
+   legs, and extends `SymbolSpec` with asset class, spread markup, rounding, execution profile,
+   and spike-filter contract fields. v1-v5 snapshots upcast by rebuilding indexes from orders and
+   accounts, computing idempotency fingerprints from legacy commands, and defaulting the new
+   registry/market fields.
 5. **openraft:** pinned minor; upgrade is an explicit bit with a cluster upgrade drill.
 6. **Projections:** every schema change ships with a rebuild test from `seq 0`.
 

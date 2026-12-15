@@ -166,6 +166,10 @@ fields. Never `gettimeofday` per tick.
   and risk/challenge evaluation borrows account fields instead of cloning full accounts.
 - Idempotency records store a 32-byte BLAKE3 fingerprint of the canonical postcard command instead
   of cloning the full command; conflict/replay semantics are unchanged.
+- Phase C adds a schema-v6 symbol registry/override command surface, fixed-point FX conversion with
+  auditable `fx_conversions` legs (no f64), spike-filter quarantine before risk/trigger evaluation,
+  deterministic 1m OHLCV bars, and `/v1/bars` + market-data metrics (`ticks_rejected_total`,
+  `bars_closed_total`, `symbols_quarantined`).
 
 ---
 

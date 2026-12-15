@@ -49,9 +49,12 @@ equals the incrementally maintained value. Live path uses deltas; tests prove eq
 ## 4. Cross-currency conversion
 
 - `convert(amount: Money, from, to) -> Money` using a `Price`-scaled rate (no f64).
-- Rate source: conversion quote stream with its own staleness rule; missing rate → use last good
-  + warn; if none → reject order (`NO_RATE`) rather than guess.
-- MVP: USD accounts only (no conversion path), conversion is Bit 13.
+- Rate source: sequenced conversion-rate stream (`RecordConversionRate`) keyed by `BASE/QUOTE`,
+  with its own staleness rule (`FX_STALE_AFTER_MICROS`); stale rate → use last good + warn; if none
+  → reject order (`NO_RATE`) rather than guess.
+- Implemented in Bit 13: deposits/withdrawals convert to account currency with an auditable
+  `fx_conversions` ledger leg; margin and floating/realized P&L convert from symbol profit/margin
+  currency to account currency using half-even fixed-point arithmetic.
 
 ## 5. Margin call & stop-out
 

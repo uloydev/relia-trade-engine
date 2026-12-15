@@ -159,5 +159,6 @@ A-Book/FIX routing (Epic 4) · multi-tenant (Epic 9) · copy/MAM (Epic 10) · pa
 
 Bits 0 to 12 and the broker core prerequisites are implemented and verified: single-voter openraft
 runtime, challenge API and web summary, pending orders with calendar/DST expiry, protect SL/TP
-with OCO and partial close, property-based invariants, stable `cargo-afl` fuzz smoke, pending
-trigger perf suite, and the web trader pending/protection controls. Next: **Bit 13 — Multi-currency**.
+with OCO and partial close, phase C multi-currency/symbol-registry/market-data hardening,
+property-based invariants, stable `cargo-afl` fuzz smoke, pending trigger perf suite, and the web
+trader pending/protection controls. Next: **Bit 16 — Snapshots + compaction**.
