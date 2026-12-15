@@ -16,3 +16,5 @@
 /web/test-results/
 /web/playwright-report/
 /.relia-smoke/
+
+/web/tsconfig.tsbuildinfo
