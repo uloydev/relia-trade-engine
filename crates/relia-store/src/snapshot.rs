@@ -64,6 +64,20 @@ pub struct SnapshotRecord {
     pub body: Vec<u8>,
 }
 
+/// Decode and validate snapshot bytes without touching the filesystem.
+pub fn decode_snapshot_bytes(bytes: &[u8]) -> Result<SnapshotRecord, StoreError> {
+    let record: SnapshotRecord = postcard::from_bytes(bytes)
+        .map_err(|e| StoreError::CorruptSnapshot(format!("snapshot decode: {e}")))?;
+    if record.manifest.v != SNAPSHOT_VERSION {
+        return Err(StoreError::UnsupportedVersion(record.manifest.v));
+    }
+    let actual = crc32c::crc32c(&record.body);
+    if actual != record.manifest.body_checksum {
+        return Err(StoreError::SnapshotChecksum);
+    }
+    Ok(record)
+}
+
 /// Single-slot snapshot store: one current snapshot replaced atomically.
 #[derive(Debug, Clone)]
 pub struct SnapshotStore {
@@ -110,16 +124,7 @@ impl SnapshotStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
         };
-        let record: SnapshotRecord = postcard::from_bytes(&bytes)
-            .map_err(|e| StoreError::CorruptSnapshot(format!("snapshot decode: {e}")))?;
-        if record.manifest.v != SNAPSHOT_VERSION {
-            return Err(StoreError::UnsupportedVersion(record.manifest.v));
-        }
-        let actual = crc32c::crc32c(&record.body);
-        if actual != record.manifest.body_checksum {
-            return Err(StoreError::SnapshotChecksum);
-        }
-        Ok(Some(record))
+        decode_snapshot_bytes(&bytes).map(Some)
     }
 
     /// Whether a snapshot file exists.

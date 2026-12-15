@@ -42,7 +42,11 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, StoreError> {
         .map_err(|_| StoreError::Io(std::io::Error::other("storage mutex poisoned")))
 }
 
-fn storage_io(err: StoreError, subject: ErrorSubject<u64>, verb: ErrorVerb) -> StorageError<u64> {
+pub(crate) fn storage_io(
+    err: StoreError,
+    subject: ErrorSubject<u64>,
+    verb: ErrorVerb,
+) -> StorageError<u64> {
     StorageError::from_io_error(subject, verb, std::io::Error::other(err.to_string()))
 }
 
@@ -58,7 +62,7 @@ fn decode_err(
     )
 }
 
-fn log_id_from_parts(index: u64, term: u64) -> LogId<u64> {
+pub(crate) fn log_id_from_parts(index: u64, term: u64) -> LogId<u64> {
     LogId::new(CommittedLeaderId::new(term, SINGLE_VOTER_NODE_ID), index)
 }
 
@@ -67,11 +71,7 @@ fn entry_to_wal(entry: Entry<ReliaRaftConfig>) -> Result<WalEntry, StoreError> {
     let term = entry.log_id.leader_id.term;
     match entry.payload {
         EntryPayload::Blank => Ok(WalEntry::new(seq, term, RecordType::Noop, Vec::new())),
-        EntryPayload::Normal(data) => {
-            let payload = postcard::to_allocvec(&data)
-                .map_err(|e| StoreError::Serialization(format!("entry encode: {e}")))?;
-            Ok(WalEntry::new(seq, term, RecordType::Command, payload))
-        }
+        EntryPayload::Normal(data) => Ok(WalEntry::new(seq, term, RecordType::Command, data)),
         EntryPayload::Membership(membership) => {
             let payload = postcard::to_allocvec(&membership)
                 .map_err(|e| StoreError::Serialization(format!("membership encode: {e}")))?;
@@ -83,11 +83,7 @@ fn entry_to_wal(entry: Entry<ReliaRaftConfig>) -> Result<WalEntry, StoreError> {
 fn wal_to_entry(entry: WalEntry) -> Result<Entry<ReliaRaftConfig>, StoreError> {
     let log_id = log_id_from_parts(entry.seq.get(), entry.term);
     let payload = match entry.record_type {
-        RecordType::Command => {
-            let data: Vec<u8> = postcard::from_bytes(&entry.payload)
-                .map_err(|e| StoreError::Serialization(format!("entry decode: {e}")))?;
-            EntryPayload::Normal(data)
-        }
+        RecordType::Command => EntryPayload::Normal(entry.payload),
         RecordType::Noop | RecordType::SnapshotMarker => EntryPayload::Blank,
         RecordType::Membership => {
             let membership: Membership<u64, BasicNode> = postcard::from_bytes(&entry.payload)
@@ -143,6 +139,17 @@ impl WalLogStore {
     /// Current number of durable entries.
     pub fn entry_count(&self) -> Result<usize, StoreError> {
         Ok(lock(&self.inner)?.wal.len())
+    }
+
+    /// Whether the WAL uses the pre-openraft direct-loop layout.
+    pub fn is_legacy_wal(&self) -> Result<bool, StoreError> {
+        let inner = lock(&self.inner)?;
+        Ok(inner
+            .wal
+            .entries()
+            .first()
+            .map(|entry| entry.record_type == RecordType::Command)
+            .unwrap_or(false))
     }
 
     /// Directory-independent low-level read used by tests and tooling.

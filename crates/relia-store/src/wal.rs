@@ -121,15 +121,9 @@ impl Wal {
             Err(err) => return Err(err.into()),
         };
 
-        let mut torn = false;
-        let mut entries = Vec::new();
-        let mut offsets = Vec::new();
-        let mut next_offset = WAL_HEADER_LEN as u64;
-        let mut file;
-
-        match bytes_opt {
+        let (mut file, entries, offsets, next_offset, torn) = match bytes_opt {
             None => {
-                file = OpenOptions::new()
+                let mut file = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(true)
@@ -138,101 +132,24 @@ impl Wal {
                 let header = encode_header(shard_u16);
                 file.write_all(&header)?;
                 file.sync_all()?;
+                (file, Vec::new(), Vec::new(), WAL_HEADER_LEN as u64, false)
             }
             Some(bytes) => {
-                if bytes.len() < WAL_HEADER_LEN {
-                    return Err(StoreError::InvalidHeader("file shorter than header".into()));
-                }
-                let header = &bytes[..WAL_HEADER_LEN];
-                validate_header(header, shard_id)?;
-
-                let mut cursor = WAL_HEADER_LEN;
-                let mut last_seq: Option<u64> = None;
-                loop {
-                    if cursor == bytes.len() {
-                        break;
-                    }
-                    let remaining = bytes.len() - cursor;
-                    if remaining < FRAME_HEADER_LEN + FRAME_TRAILER_LEN {
-                        torn = true;
-                        break;
-                    }
-                    let len = u32::from_le_bytes([
-                        bytes[cursor],
-                        bytes[cursor + 1],
-                        bytes[cursor + 2],
-                        bytes[cursor + 3],
-                    ]);
-                    if len > MAX_FRAME_PAYLOAD {
-                        return Err(StoreError::CorruptLog(format!(
-                            "frame length {len} exceeds limit at offset {cursor}"
-                        )));
-                    }
-                    let frame_len = FRAME_HEADER_LEN
-                        .checked_add(len as usize)
-                        .and_then(|v| v.checked_add(FRAME_TRAILER_LEN))
-                        .ok_or_else(|| StoreError::CorruptLog("frame length overflow".into()))?;
-                    let frame_end = cursor
-                        .checked_add(frame_len)
-                        .ok_or_else(|| StoreError::CorruptLog("frame offset overflow".into()))?;
-                    if frame_end > bytes.len() {
-                        torn = true;
-                        break;
-                    }
-                    let crc_start = cursor + 4;
-                    let crc_end = frame_end - FRAME_TRAILER_LEN;
-                    let stored = u32::from_le_bytes([
-                        bytes[crc_end],
-                        bytes[crc_end + 1],
-                        bytes[crc_end + 2],
-                        bytes[crc_end + 3],
-                    ]);
-                    let actual = crc32c::crc32c(&bytes[crc_start..crc_end]);
-                    if stored != actual {
-                        if frame_end == bytes.len() {
-                            torn = true;
-                            break;
-                        }
-                        return Err(StoreError::CorruptLog(format!(
-                            "crc mismatch at offset {cursor}"
-                        )));
-                    }
-                    let seq = u64::from_le_bytes(
-                        bytes[cursor + 4..cursor + 12]
-                            .try_into()
-                            .map_err(|_| StoreError::CorruptLog("seq slice".into()))?,
-                    );
-                    let term = u64::from_le_bytes(
-                        bytes[cursor + 12..cursor + 20]
-                            .try_into()
-                            .map_err(|_| StoreError::CorruptLog("term slice".into()))?,
-                    );
-                    let tag = u16::from_le_bytes([bytes[cursor + 20], bytes[cursor + 21]]);
-                    let record_type = RecordType::from_u16(tag).ok_or_else(|| {
-                        StoreError::CorruptLog(format!("unknown record type {tag}"))
-                    })?;
-                    if let Some(prev) = last_seq {
-                        if seq != prev.saturating_add(1) {
-                            return Err(StoreError::CorruptLog(format!(
-                                "non-contiguous seq: {prev} then {seq}"
-                            )));
-                        }
-                    }
-                    last_seq = Some(seq);
-                    let payload = bytes[cursor + FRAME_HEADER_LEN..crc_end].to_vec();
-                    entries.push(WalEntry::new(Seq::new(seq), term, record_type, payload));
-                    offsets.push(cursor as u64);
-                    cursor = frame_end;
-                    next_offset = cursor as u64;
-                }
-
-                file = OpenOptions::new().read(true).write(true).open(&path)?;
-                if torn {
-                    file.set_len(next_offset)?;
+                let decoded = decode_wal_bytes(&bytes, shard_id)?;
+                let file = OpenOptions::new().read(true).write(true).open(&path)?;
+                if decoded.torn_tail {
+                    file.set_len(decoded.valid_len)?;
                     file.sync_all()?;
                 }
+                (
+                    file,
+                    decoded.entries,
+                    decoded.offsets,
+                    decoded.valid_len,
+                    decoded.torn_tail,
+                )
             }
-        }
+        };
         file.seek(SeekFrom::End(0))?;
 
         Ok(Self {
@@ -436,6 +353,115 @@ impl Wal {
         self.file.sync_all()?;
         Ok(())
     }
+}
+
+/// Result of decoding a WAL byte buffer without touching the filesystem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedWal {
+    pub entries: Vec<WalEntry>,
+    pub offsets: Vec<u64>,
+    pub torn_tail: bool,
+    pub valid_len: u64,
+}
+
+/// Pure WAL decoder used by `Wal::open` and fuzz targets.
+pub fn decode_wal_bytes(bytes: &[u8], shard_id: u32) -> Result<DecodedWal, StoreError> {
+    let _ = u16::try_from(shard_id).map_err(|_| StoreError::ShardMismatch {
+        file: 0,
+        requested: shard_id,
+    })?;
+    if bytes.len() < WAL_HEADER_LEN {
+        return Err(StoreError::InvalidHeader("file shorter than header".into()));
+    }
+    let header = &bytes[..WAL_HEADER_LEN];
+    validate_header(header, shard_id)?;
+
+    let mut torn = false;
+    let mut entries = Vec::new();
+    let mut offsets = Vec::new();
+    let mut cursor = WAL_HEADER_LEN;
+    let mut last_seq: Option<u64> = None;
+    loop {
+        if cursor == bytes.len() {
+            break;
+        }
+        let remaining = bytes.len() - cursor;
+        if remaining < FRAME_HEADER_LEN + FRAME_TRAILER_LEN {
+            torn = true;
+            break;
+        }
+        let len = u32::from_le_bytes([
+            bytes[cursor],
+            bytes[cursor + 1],
+            bytes[cursor + 2],
+            bytes[cursor + 3],
+        ]);
+        if len > MAX_FRAME_PAYLOAD {
+            return Err(StoreError::CorruptLog(format!(
+                "frame length {len} exceeds limit at offset {cursor}"
+            )));
+        }
+        let frame_len = FRAME_HEADER_LEN
+            .checked_add(len as usize)
+            .and_then(|v| v.checked_add(FRAME_TRAILER_LEN))
+            .ok_or_else(|| StoreError::CorruptLog("frame length overflow".into()))?;
+        let frame_end = cursor
+            .checked_add(frame_len)
+            .ok_or_else(|| StoreError::CorruptLog("frame offset overflow".into()))?;
+        if frame_end > bytes.len() {
+            torn = true;
+            break;
+        }
+        let crc_start = cursor + 4;
+        let crc_end = frame_end - FRAME_TRAILER_LEN;
+        let stored = u32::from_le_bytes([
+            bytes[crc_end],
+            bytes[crc_end + 1],
+            bytes[crc_end + 2],
+            bytes[crc_end + 3],
+        ]);
+        let actual = crc32c::crc32c(&bytes[crc_start..crc_end]);
+        if stored != actual {
+            if frame_end == bytes.len() {
+                torn = true;
+                break;
+            }
+            return Err(StoreError::CorruptLog(format!(
+                "crc mismatch at offset {cursor}"
+            )));
+        }
+        let seq = u64::from_le_bytes(
+            bytes[cursor + 4..cursor + 12]
+                .try_into()
+                .map_err(|_| StoreError::CorruptLog("seq slice".into()))?,
+        );
+        let term = u64::from_le_bytes(
+            bytes[cursor + 12..cursor + 20]
+                .try_into()
+                .map_err(|_| StoreError::CorruptLog("term slice".into()))?,
+        );
+        let tag = u16::from_le_bytes([bytes[cursor + 20], bytes[cursor + 21]]);
+        let record_type = RecordType::from_u16(tag)
+            .ok_or_else(|| StoreError::CorruptLog(format!("unknown record type {tag}")))?;
+        if let Some(prev) = last_seq {
+            if seq != prev.saturating_add(1) {
+                return Err(StoreError::CorruptLog(format!(
+                    "non-contiguous seq: {prev} then {seq}"
+                )));
+            }
+        }
+        last_seq = Some(seq);
+        let payload = bytes[cursor + FRAME_HEADER_LEN..crc_end].to_vec();
+        entries.push(WalEntry::new(Seq::new(seq), term, record_type, payload));
+        offsets.push(cursor as u64);
+        cursor = frame_end;
+    }
+    Ok(DecodedWal {
+        entries,
+        offsets,
+        torn_tail: torn,
+        valid_len: cursor as u64,
+    })
 }
 
 fn encode_header(shard_id: u16) -> Vec<u8> {
