@@ -5,7 +5,9 @@ ledger, market data, APIs, and the services around them.
 
 **Status:** Bits 1 to 10 implemented: fixed-point types, WAL/snapshots/openraft adapters,
 deterministic core with ledger, market orders, valuation, stop-out/NBP, prop-firm rules,
-HTTP node and the thin web trader. See `PLAN.md` and `web/README.md`.
+HTTP node and the thin web trader. The node now runs a single-voter openraft instance with all
+mutations through `Raft::client_write`, state snapshots, and a challenge API plus read-only web
+challenge panel. See `PLAN.md`, `openapi/openapi-v1.yaml`, and `web/README.md`.
 
 ## Docs
 
@@ -45,6 +47,8 @@ Requires the pinned toolchain in `rust-toolchain.toml`.
 cargo build --workspace
 cargo test --workspace
 just ci          # fmt check + clippy -D warnings + tests
+./scripts/perf-smoke.sh > perf-report.json
+python3 scripts/perf-compare.py perf-report.json
 
 # Web trader and API node
 cargo build -p relia-node

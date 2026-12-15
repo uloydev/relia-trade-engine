@@ -148,4 +148,7 @@ A-Book/FIX routing (Epic 4) · multi-tenant (Epic 9) · copy/MAM (Epic 10) · pa
 
 ## Current position
 
-Bit 0 approved. Next: **Bit 1 — `relia-types`** (fixed-point Price/Qty/Money, IDs, errors, no-f64 gate).
+Bits 0 to 10 and the broker core prerequisites are implemented and verified: single-voter openraft
+runtime, challenge API and web summary, property-based invariants, stable `cargo-afl` fuzz smoke,
+and the broker-core perf harness with CI jobs. Next: **Bit 11 — Pending orders** (limit/stop/stop-limit,
+tick trigger watcher, gap handling, expiry).

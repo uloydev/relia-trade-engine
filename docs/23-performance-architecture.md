@@ -298,3 +298,19 @@ Shards scale linearly until NIC/disk/kernel limits. Capacity is validated, not a
 | Kernel bypass (optional) | Lowest ingest latency | Ops complexity; not default |
 
 Rule: optimize only with measurement; never trade correctness or determinism for a benchmark.
+
+---
+
+## Performance harness commands
+
+```sh
+./scripts/perf-smoke.sh > perf-report.json
+python3 scripts/perf-compare.py perf-report.json
+python3 scripts/perf-compare.py perf-report.json --threshold 0.10 --baseline-dir bench/baselines
+```
+
+The harness reports JSON suites (`orders_apply`, `valuation`, `replay`,
+`wal_append_fsync_batch`, `raft_single_commit`) with fixed-bucket histograms and
+p50/p99/p999/max values. Public runners use the absolute smoke ceiling only. The 10% p99
+regression gate applies when `bench/baselines/<suite>.json` exists; baselines are updated only
+from a recorded run on pinned hardware listed in `bench/HARDWARE.md`. See `bench/README.md`.
