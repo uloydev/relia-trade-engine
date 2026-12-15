@@ -1,0 +1,9 @@
+{
+  "name": "Relia Web Trader",
+  "short_name": "Relia",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f6f6f4",
+  "theme_color": "#f6f6f4",
+  "icons": []
+}
