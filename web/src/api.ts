@@ -1,5 +1,6 @@
 import type {
   AccountView,
+  ChallengeView,
   ErrorEnvelope,
   LoginResponse,
   OrderResult,
@@ -152,4 +153,8 @@ export function closePosition(
       body: {},
     },
   );
+}
+
+export function fetchChallenges(token: string, accountId: number): Promise<ChallengeView[]> {
+  return request<ChallengeView[]>(`/v1/accounts/${accountId}/challenges`, { token });
 }

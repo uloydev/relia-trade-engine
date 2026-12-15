@@ -86,3 +86,19 @@ export interface ErrorEnvelope {
   request_id: string;
   retryable: boolean;
 }
+
+export interface ChallengeView {
+  challenge_id: number;
+  account_id: number;
+  phase: string;
+  start_balance: string;
+  profit_target: string;
+  current_equity: string;
+  profit_progress: string;
+  max_daily_loss: string;
+  max_drawdown: string;
+  trading_days: number;
+  status: string;
+  violated_rules: string[];
+  reason: string | null;
+}

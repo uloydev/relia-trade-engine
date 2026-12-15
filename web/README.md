@@ -50,11 +50,22 @@ route, within the 250 KB budget.
   minor units, submit disabled for stale/disconnected/inactive account.
 - Positions with Close dialog (Cancel, Escape, Confirm, focus return) and realized P/L notice.
 - Orders history with state and reject code or close P/L.
+- Read-only challenge summary panel: phase, profit progress against target, daily loss and max
+  drawdown limits, trading days, status, violated rules, and reason. Shows "No active challenge."
+  when the account has none.
 - States: loading, empty, inline load error with Retry and request id, stale banner with `--`
   values, disconnected banner and automatic reconnect, submitting, filled, rejected.
 - Light and dark themes stored under `relia.theme`; 360 px to 1440 px layouts; 44 px targets;
   keyboard order and visible focus; `aria-live` for fills and close results.
 - No em dashes, emojis, gradients, fake charts, dead controls, or invented data.
+
+## Local data reset after openraft migration
+
+`relia-node` now writes commands through a single-voter openraft log. A `.relia` directory created
+by the earlier direct WAL loop is rejected at startup with a legacy WAL error instead of being
+silently mixed with openraft metadata. Delete the local data directory (`rm -rf .relia`, or the
+configured `RELIA_DATA_DIR`) and restart the node to create a fresh demo log. The seed account is
+recreated automatically; do not delete production data.
 
 Copy comes from `design/copy.md`; tokens match `docs/31-design-system.md`; states match
 `design/flows.md` and `design/accessibility.md`.

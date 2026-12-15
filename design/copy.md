@@ -37,6 +37,26 @@ states the fact and the next action. Codes come from `docs/27`.
 | margin_level | Margin level |
 | margin_level_none | `--` |
 
+## Challenge summary
+
+| Key | Text |
+| --- | --- |
+| challenge_title | Challenge |
+| challenge_empty | No active challenge. |
+| challenge_phase | Phase |
+| challenge_phase1 | Phase 1 |
+| challenge_phase2 | Phase 2 |
+| challenge_funded | Funded |
+| challenge_profit_progress | Profit progress |
+| challenge_daily_loss_limit | Daily loss limit |
+| challenge_max_drawdown | Max drawdown |
+| challenge_trading_days | Trading days |
+| challenge_violated_rules | Violated rules |
+| challenge_reason | Reason |
+| challenge_status_active | Active |
+| challenge_status_passed | Passed |
+| challenge_status_failed | Failed |
+
 ## Watchlist and quotes
 
 | Key | Text |

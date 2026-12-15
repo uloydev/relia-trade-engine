@@ -5,6 +5,7 @@ import {
   NetworkError,
   closePosition,
   fetchAccount,
+  fetchChallenges,
   fetchOrders,
   fetchPositions,
   fetchQuotes,
@@ -30,6 +31,7 @@ import {
 } from "./format";
 import type {
   AccountView,
+  ChallengeView,
   OrderView,
   PositionView,
   QuoteView,
@@ -79,6 +81,35 @@ function messageWithCode(err: ApiError): string {
 
 function formatAccountId(id: number): string {
   return `DEMO-${String(id).padStart(5, "0")}`;
+}
+
+function challengePhaseLabel(phase: string): string {
+  const labels: Record<string, string> = {
+    phase1: "Phase 1",
+    phase2: "Phase 2",
+    funded: "Funded",
+  };
+  return labels[phase] ?? phase;
+}
+
+function challengeStatusLabel(status: string): string {
+  const labels: Record<string, string> = {
+    active: "Active",
+    passed: "Passed",
+    failed: "Failed",
+  };
+  return labels[status] ?? status;
+}
+
+function ruleLabel(code: string): string {
+  const labels: Record<string, string> = {
+    profit_target: "Profit target",
+    max_daily_loss: "Max daily loss",
+    max_total_drawdown: "Max total drawdown",
+    min_trading_days: "Min trading days",
+    consistency: "Consistency",
+  };
+  return labels[code] ?? code;
 }
 
 function ThemeToggle({ theme, onChange }: { theme: Theme; onChange: (theme: Theme) => void }) {
@@ -280,6 +311,73 @@ function AccountSummary({ account }: { account: AccountView | null }) {
         <span className="label">Status</span>
         <span className="summary-value">{accountStatusLabel(account.status)}</span>
       </div>
+    </section>
+  );
+}
+
+function ChallengePanel({
+  challenge,
+  currency,
+}: {
+  challenge: ChallengeView | null;
+  currency: string;
+}) {
+  return (
+    <section className="panel challenge-panel area-challenge" aria-labelledby="challenge-title">
+      <div className="panel-head">
+        <h2 id="challenge-title">Challenge</h2>
+        {challenge ? (
+          <span className={`state challenge-state-${challenge.status}`}>
+            {challengeStatusLabel(challenge.status)}
+          </span>
+        ) : null}
+      </div>
+      {!challenge ? (
+        <p className="empty">No active challenge.</p>
+      ) : (
+        <div className="challenge-grid">
+          <div className="summary-cell">
+            <span className="label">Phase</span>
+            <span className="summary-value">{challengePhaseLabel(challenge.phase)}</span>
+          </div>
+          <div className="summary-cell">
+            <span className="label">Profit progress</span>
+            <span className="mono summary-value">
+              {formatSignedMoneyString(challenge.profit_progress)} / {groupMoneyString(challenge.profit_target)} {currency}
+            </span>
+          </div>
+          <div className="summary-cell">
+            <span className="label">Daily loss limit</span>
+            <span className="mono summary-value">
+              {groupMoneyString(challenge.max_daily_loss)} {currency}
+            </span>
+          </div>
+          <div className="summary-cell">
+            <span className="label">Max drawdown</span>
+            <span className="mono summary-value">
+              {groupMoneyString(challenge.max_drawdown)} {currency}
+            </span>
+          </div>
+          <div className="summary-cell">
+            <span className="label">Trading days</span>
+            <span className="mono summary-value">{challenge.trading_days}</span>
+          </div>
+          <div className="summary-cell">
+            <span className="label">Violated rules</span>
+            <span className="summary-value">
+              {challenge.violated_rules.length === 0
+                ? "--"
+                : challenge.violated_rules.map(ruleLabel).join(", ")}
+            </span>
+          </div>
+          {challenge.reason ? (
+            <div className="challenge-reason">
+              <span className="label">Reason</span>
+              <span className="summary-value">{challenge.reason}</span>
+            </div>
+          ) : null}
+        </div>
+      )}
     </section>
   );
 }
@@ -768,6 +866,7 @@ export default function App() {
   const [account, setAccount] = useState<AccountView | null>(null);
   const [positions, setPositions] = useState<PositionView[]>([]);
   const [orders, setOrders] = useState<OrderView[]>([]);
+  const [challenges, setChallenges] = useState<ChallengeView[]>([]);
   const [selectedSymbol, setSelectedSymbol] = useState("EURUSD");
   const [side, setSide] = useState<"buy" | "sell">("buy");
   const [qty, setQty] = useState("1.00");
@@ -807,13 +906,15 @@ export default function App() {
 
   const loadBundle = useCallback(async () => {
     if (!token || !accountId) return;
-    const [nextSymbols, nextQuotes, nextAccount, nextPositions, nextOrders] = await Promise.all([
-      fetchSymbols(token),
-      fetchQuotes(token),
-      fetchAccount(token, accountId),
-      fetchPositions(token, accountId),
-      fetchOrders(token, accountId),
-    ]);
+    const [nextSymbols, nextQuotes, nextAccount, nextPositions, nextOrders, nextChallenges] =
+      await Promise.all([
+        fetchSymbols(token),
+        fetchQuotes(token),
+        fetchAccount(token, accountId),
+        fetchPositions(token, accountId),
+        fetchOrders(token, accountId),
+        fetchChallenges(token, accountId),
+      ]);
     const quoteMap: Record<number, QuoteView> = {};
     for (const quote of nextQuotes) quoteMap[quote.symbol_id] = quote;
     setSymbols(nextSymbols);
@@ -821,6 +922,7 @@ export default function App() {
     setAccount(nextAccount);
     setPositions(nextPositions);
     setOrders(nextOrders);
+    setChallenges(nextChallenges);
     setLastQuotesAt(Date.now());
     setNow(Date.now());
   }, [token, accountId]);
@@ -842,6 +944,7 @@ export default function App() {
       setAccount(null);
       setPositions([]);
       setOrders([]);
+      setChallenges([]);
       setLastQuotesAt(null);
       setConnected(true);
       setPollErrorMessage("");
@@ -1172,6 +1275,11 @@ export default function App() {
             </nav>
 
             <AccountSummary account={account} />
+
+            <ChallengePanel
+              challenge={challenges.length > 0 ? challenges[challenges.length - 1] : null}
+              currency={account.currency}
+            />
 
             <Watchlist
               symbols={symbols}

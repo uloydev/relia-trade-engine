@@ -160,3 +160,54 @@ test("768 and 1024 layouts have no horizontal overflow", async ({ page }) => {
     await page.evaluate(() => sessionStorage.clear());
   }
 });
+
+test("challenge summary renders from API in light, dark, and mobile", async ({ page }) => {
+  await signIn(page);
+  const session = await page.evaluate(() => ({
+    token: sessionStorage.getItem("relia.token"),
+    accountId: sessionStorage.getItem("relia.accountId"),
+  }));
+  expect(session.token).toBeTruthy();
+  expect(session.accountId).toBeTruthy();
+  const start = await page.request.post(
+    `http://127.0.0.1:8080/v1/accounts/${session.accountId}/challenges`,
+    {
+      headers: {
+        Authorization: `Bearer ${session.token}`,
+        "Idempotency-Key": `pw-challenge-${Date.now()}`,
+      },
+      data: {
+        rules: {
+          profit_target: "100000.00",
+          max_daily_loss: "100000.00",
+          max_total_drawdown: "100000.00",
+          min_trading_days: 1,
+        },
+      },
+    },
+  );
+  expect(start.ok()).toBeTruthy();
+
+  const panel = page.locator(".challenge-panel");
+  await expect(page.getByRole("heading", { name: "Challenge" })).toBeVisible();
+  await expect(panel).toContainText("Phase 1");
+  await expect(panel).toContainText("Active");
+  await expect(panel).toContainText("100,000.00");
+  await expect(panel).toContainText("Profit progress");
+
+  await page.getByRole("button", { name: "Dark" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(panel).toBeVisible();
+  const darkBackground = await panel.evaluate((element) => getComputedStyle(element).backgroundColor);
+  await page.getByRole("button", { name: "Light" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  const lightBackground = await panel.evaluate((element) => getComputedStyle(element).backgroundColor);
+  expect(lightBackground).not.toBe(darkBackground);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(panel).toBeVisible();
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(0);
+});
