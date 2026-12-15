@@ -643,4 +643,38 @@ mod tests {
         ));
         assert_eq!(wal.len(), 1);
     }
+    #[test]
+    fn decoder_never_panics_on_truncations_and_bitflips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.log");
+        {
+            let mut wal = Wal::open(&path, 0).unwrap();
+            wal.append(entry(1, 1, b"alpha")).unwrap();
+            wal.append(entry(2, 1, b"beta-payload")).unwrap();
+            wal.append(entry(3, 2, b"gamma")).unwrap();
+        }
+        let original = fs::read(&path).unwrap();
+        let fuzz_dir = tempfile::tempdir().unwrap();
+        // Every truncation point from empty file to full frame.
+        for cut in 0..=original.len() {
+            let candidate = fuzz_dir.path().join("cut.log");
+            fs::write(&candidate, &original[..cut]).unwrap();
+            let _ = Wal::open(&candidate, 0);
+        }
+        // Every single-byte bit flip (8 masks per byte) must return Ok or Err, never panic.
+        for index in 0..original.len() {
+            for mask in [0x01u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80] {
+                let mut bytes = original.clone();
+                bytes[index] ^= mask;
+                let candidate = fuzz_dir.path().join("flip.log");
+                fs::write(&candidate, &bytes).unwrap();
+                let result = Wal::open(&candidate, 0);
+                if let Ok(wal) = result {
+                    for record in wal.entries() {
+                        assert!(!record.payload.is_empty());
+                    }
+                }
+            }
+        }
+    }
 }
