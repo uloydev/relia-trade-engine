@@ -10,7 +10,9 @@ description = "WAL, snapshots, and openraft storage adapters"
 workspace = true
 
 [dependencies]
-relia-types = { path = "../relia-types" }
+relia-types = { version = "0.1.0", path = "../relia-types" }
+relia-core = { version = "0.1.0", path = "../relia-core" }
+blake3 = "1"
 serde = { version = "1.0", features = ["derive"] }
 postcard = { version = "1.2", features = ["use-std"] }
 crc32c = "0.6"
@@ -18,5 +20,6 @@ openraft = { version = "0.9", features = ["serde", "storage-v2"] }
 thiserror = "2.0"
 
 [dev-dependencies]
+proptest = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

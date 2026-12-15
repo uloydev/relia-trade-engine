@@ -10,8 +10,8 @@ description = "Reference model, golden-stream harness, and test fakes"
 workspace = true
 
 [dependencies]
-relia-types = { path = "../relia-types" }
-relia-core = { path = "../relia-core" }
+relia-types = { version = "0.1.0", path = "../relia-types" }
+relia-core = { version = "0.1.0", path = "../relia-core" }
 postcard = { version = "1.2", features = ["use-std"] }
 blake3 = "1"
 serde = { version = "1.0", features = ["derive"] }
