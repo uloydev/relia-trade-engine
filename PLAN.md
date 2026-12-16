@@ -157,8 +157,16 @@ A-Book/FIX routing (Epic 4) · multi-tenant (Epic 9) · copy/MAM (Epic 10) · pa
 
 ## Current position
 
-Bits 0 to 12 and the broker core prerequisites are implemented and verified: single-voter openraft
-runtime, challenge API and web summary, pending orders with calendar/DST expiry, protect SL/TP
-with OCO and partial close, phase C multi-currency/symbol-registry/market-data hardening,
-property-based invariants, stable `cargo-afl` fuzz smoke, pending trigger perf suite, and the web
-trader pending/protection controls. Next: **Bit 16 — Snapshots + compaction**.
+Bits 0 through 22 have implementations. Phase D adds snapshot compaction and restart recovery,
+three-voter failover and learner snapshot install, the HTTP edge controls, dealing and hedging,
+committed-deal audit export, and durable PostgreSQL projection batches.
+
+The three-voter loopback drill checks a successful replacement-leader write within five seconds,
+preservation of both acknowledged deposits, restart catch-up, and addition of a new voter.
+The pinned single-node Docker smoke (`i5-12450h-2c-4g`, CPUs 0 and 2, 4 GiB) measured about
+200 mixed requests/s with no errors or dropped iterations and 7.83 ms order-ack p99. That run
+missed the earlier 5 ms target and does not establish a production SLO.
+
+Deployment limits: keep Raft peer sockets private; HTTP sessions are node-local; hedge ticket
+operations use engine commands; audit is locally tamper-evident, not WORM; SQL spool delivery
+uses a separate ordered importer. Phase E programs remain separate design tracks.
