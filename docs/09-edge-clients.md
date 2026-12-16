@@ -56,3 +56,12 @@ compete with MT5's terminal on day one.
 - Per-IP and per-session rate limits, connection caps, SYN/DoS protection upstream.
 - Auth failures rate-limited and logged; credential stuffing detection.
 - No direct database or engine exposure from the internet.
+
+Bit 18 implements the HTTP access subset. Set `RELIA_TLS_CERT` and `RELIA_TLS_KEY` together
+for PEM-based HTTPS. `RELIA_RATE_LIMIT_RPS` and `RELIA_RATE_LIMIT_BURST` set the per-peer
+request budget. `RELIA_BAR_CACHE_MS` controls the bounded closed-bar cache; use it only for
+session-independent data. IP masking is on by default (`RELIA_MASK_CLIENT_IPS`).
+
+The limiter uses the connected socket address and ignores forwarded headers. Behind a proxy,
+enforce end-client limits at that trusted proxy. Keep the engine listener private; upstream
+connection limits and DDoS protection remain deployment responsibilities.

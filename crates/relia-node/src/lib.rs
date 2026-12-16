@@ -1,11 +1,14 @@
 //! Relia node: wires store, core, and API.
 
 pub mod clock;
+pub mod compliance;
 pub mod error;
+pub mod export;
 pub mod metrics;
 pub mod network;
 pub mod seed;
 pub mod service;
+pub mod tls;
 
 pub use clock::SystemClock;
 pub use error::NodeError;

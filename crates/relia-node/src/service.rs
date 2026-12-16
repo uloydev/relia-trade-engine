@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -12,9 +13,9 @@ use openraft::error::{ClientWriteError, RaftError};
 use openraft::{BasicNode, Raft};
 use relia_api::{
     AccountView, ApiError, Backend, BarView, ChallengeRulesRequest, ChallengeView,
-    ClosePositionRequest, DepositRequest, LoginRequest, LoginResponse, ModifyOrderRequest,
-    OrderResult, OrderView, PlaceOrderRequest, PositionView, QuoteView, Session,
-    StartChallengeRequest, SymbolView, WithdrawRequest,
+    ClosePositionRequest, DealerQueueView, DepositRequest, ExposureView, LoginRequest,
+    LoginResponse, ModifyOrderRequest, OrderResult, OrderView, PlaceOrderRequest, PositionView,
+    QuoteView, Session, StartChallengeRequest, SymbolView, WithdrawRequest,
 };
 use relia_core::{
     Challenge, ChallengePhase, ChallengeRules, Clock, Command, CommandEnvelope, CommandResponse,
@@ -30,11 +31,14 @@ use relia_types::{
     TenantId, Timestamp,
 };
 use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::compliance::{AuditAction, ComplianceStore};
 use crate::error::NodeError;
+use crate::export::{ProjectionExporter, SqlSink};
 use crate::metrics::{refresh_gauges, NodeMetrics};
-use crate::network::NoopRaftNetworkFactory;
+use crate::network::{serve_raft_rpc, TcpRaftNetworkFactory};
 use crate::seed::{
     demo_initial_deposit, demo_shard, demo_symbols, hex_string, quote_bases, synthetic_quote,
     DemoSeed, QuoteBase,
@@ -45,6 +49,30 @@ use crate::seed::{
 pub struct NodeConfig {
     pub data_dir: PathBuf,
     pub session_ttl_micros: u64,
+    /// Automatic snapshot after this many applied log entries (openraft `LogsSinceLast` policy).
+    pub snapshot_every_entries: u64,
+    /// Keep this many log entries before the snapshot for tail replay after compaction.
+    pub compaction_keep_entries: u64,
+    /// Time-based snapshot interval; zero disables time-based triggering.
+    pub snapshot_interval_micros: u64,
+    /// Raft node id (1 for a single-voter node).
+    pub node_id: u64,
+    /// Listen address for Raft RPCs; `None` keeps the node local-only.
+    pub raft_listen_addr: Option<String>,
+    /// Peer node id to Raft RPC address map.
+    pub raft_peers: BTreeMap<u64, String>,
+    /// Initial voter set; empty means `{node_id}`.
+    pub raft_initial_members: BTreeSet<u64>,
+    /// Raft heartbeat interval in milliseconds.
+    pub raft_heartbeat_interval_ms: u64,
+    /// Raft election timeout minimum in milliseconds.
+    pub raft_election_timeout_min_ms: u64,
+    /// Raft election timeout maximum in milliseconds.
+    pub raft_election_timeout_max_ms: u64,
+    /// Minimum audit retention window in days.
+    pub audit_retention_days: u64,
+    /// Explicitly grant the demo identity access to desk-wide data on this shard.
+    pub allow_demo_dealing: bool,
 }
 
 impl NodeConfig {
@@ -53,6 +81,18 @@ impl NodeConfig {
         Self {
             data_dir: data_dir.into(),
             session_ttl_micros: 3_600 * 1_000_000,
+            snapshot_every_entries: 5_000,
+            compaction_keep_entries: 100,
+            snapshot_interval_micros: 300_000_000,
+            node_id: SINGLE_VOTER_NODE_ID,
+            raft_listen_addr: None,
+            raft_peers: BTreeMap::new(),
+            raft_initial_members: BTreeSet::new(),
+            raft_heartbeat_interval_ms: 100,
+            raft_election_timeout_min_ms: 300,
+            raft_election_timeout_max_ms: 600,
+            audit_retention_days: 2_555,
+            allow_demo_dealing: false,
         }
     }
 }
@@ -176,7 +216,16 @@ async fn flush_writer_batch(
             return;
         }
     };
-    let written = raft.client_write(payload).await;
+    let written =
+        match tokio::time::timeout(Duration::from_secs(5), raft.client_write(payload)).await {
+            Ok(written) => written,
+            Err(_) => {
+                for sender in senders {
+                    let _ = sender.send(Err(ApiError::from_code(ErrorCode::Timeout)));
+                }
+                return;
+            }
+        };
     match written {
         Ok(written) => {
             if is_batch {
@@ -289,13 +338,27 @@ pub struct NodeService {
     clock: Arc<dyn Clock + Send + Sync>,
     quote_bases: BTreeMap<SymbolId, QuoteBase>,
     session_ttl_micros: u64,
-    token_counter: AtomicU64,
     command_counter: AtomicU64,
     write_guard: tokio::sync::Mutex<()>,
     writer_tx: mpsc::Sender<WriterMessage>,
     last_quote_tick_micros: AtomicU64,
+    snapshot_every_entries: u64,
+    compaction_keep_entries: u64,
+    snapshot_interval_micros: u64,
+    last_snapshot_at_micros: AtomicU64,
+    last_snapshot_index: AtomicU64,
     rpc_calls: Arc<AtomicU64>,
     data_dir: PathBuf,
+    compliance: Arc<ComplianceStore>,
+    audit_drain: Arc<Mutex<()>>,
+    subject_id: String,
+    allow_demo_dealing: bool,
+    exporter: Arc<Mutex<ProjectionExporter>>,
+    export_checkpoint_seq: Arc<AtomicU64>,
+    node_id: u64,
+    raft_addr: Option<SocketAddr>,
+    raft_server_shutdown: Mutex<Option<oneshot::Sender<()>>>,
+    raft_server_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl fmt::Debug for NodeService {
@@ -305,6 +368,19 @@ impl fmt::Debug for NodeService {
             .field("data_dir", &self.data_dir)
             .finish()
     }
+}
+
+fn demo_subject_id(tenant: u32, account: AccountId) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"relia:demo-subject:v1");
+    hasher.update(tenant.to_le_bytes());
+    hasher.update(account.get().to_le_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
 }
 
 fn lock_mutex<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, ApiError> {
@@ -334,9 +410,7 @@ async fn wait_for_leader(raft: &Raft<ReliaRaftConfig>) -> Result<(), NodeError> 
         loop {
             {
                 let current = metrics.borrow();
-                if current.running_state.is_ok()
-                    && current.current_leader == Some(SINGLE_VOTER_NODE_ID)
-                {
+                if current.running_state.is_ok() && current.current_leader.is_some() {
                     return Ok(());
                 }
             }
@@ -482,12 +556,30 @@ async fn seed_raft(
 }
 
 impl NodeService {
-    /// Open the node: initialize or restore the single-voter Raft runtime, then seed if empty.
+    /// Restore local Raft state, or bootstrap the configured initial membership.
     pub async fn open(
         config: NodeConfig,
         seed: DemoSeed,
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> Result<Arc<Self>, NodeError> {
+        if config.node_id == 0
+            || (config.raft_initial_members.len() > 1 && config.raft_listen_addr.is_none())
+        {
+            return Err(NodeError::RaftConfig(
+                "Raft requires a nonzero node ID and a listener for multiple voters".into(),
+            ));
+        }
+        for peer in config
+            .raft_initial_members
+            .iter()
+            .filter(|id| **id != config.node_id)
+        {
+            if !config.raft_peers.contains_key(peer) {
+                return Err(NodeError::RaftConfig(format!(
+                    "missing Raft address for node {peer}"
+                )));
+            }
+        }
         std::fs::create_dir_all(&config.data_dir)?;
         let shard = demo_shard();
         let log_store = WalLogStore::open(&config.data_dir, shard.get())?;
@@ -507,16 +599,25 @@ impl NodeService {
         let state_machine =
             CoreStateMachine::open(&config.data_dir, shard.get(), initial_state, Some(observer))?;
 
+        let node_id = config.node_id;
         let raft_config = openraft::Config {
             cluster_name: "relia".into(),
+            snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(
+                config.snapshot_every_entries.max(1),
+            ),
+            max_in_snapshot_log_to_keep: config.compaction_keep_entries.max(1),
+            purge_batch_size: 64,
+            heartbeat_interval: config.raft_heartbeat_interval_ms.max(1),
+            election_timeout_min: config.raft_election_timeout_min_ms.max(2),
+            election_timeout_max: config.raft_election_timeout_max_ms.max(3),
             ..Default::default()
         }
         .validate()
         .map_err(|e| NodeError::RaftConfig(e.to_string()))?;
-        let network = NoopRaftNetworkFactory::default();
+        let network = TcpRaftNetworkFactory::new(config.raft_peers.clone());
         let rpc_calls = network.rpc_calls();
         let raft = Raft::new(
-            SINGLE_VOTER_NODE_ID,
+            node_id,
             Arc::new(raft_config),
             network,
             log_store.clone(),
@@ -525,19 +626,70 @@ impl NodeService {
         .await
         .map_err(|e| NodeError::Raft(e.to_string()))?;
 
-        if !raft
-            .is_initialized()
-            .await
-            .map_err(|e| NodeError::Raft(e.to_string()))?
+        let mut raft_addr = None;
+        let mut raft_server_shutdown = None;
+        let mut raft_server_task = None;
+        if let Some(listen) = &config.raft_listen_addr {
+            let listener = TcpListener::bind(listen).await?;
+            raft_addr = listener.local_addr().ok();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            raft_server_shutdown = Some(shutdown_tx);
+            let server_raft = raft.clone();
+            raft_server_task = Some(tokio::spawn(serve_raft_rpc(
+                listener,
+                server_raft,
+                shutdown_rx,
+            )));
+        }
+
+        let initial_members = if config.raft_initial_members.is_empty() {
+            BTreeSet::from([node_id])
+        } else {
+            config.raft_initial_members.clone()
+        };
+        let is_initial_member = initial_members.contains(&node_id);
+        let is_bootstrap_leader = initial_members.iter().next().copied() == Some(node_id);
+        if is_bootstrap_leader
+            && !raft
+                .is_initialized()
+                .await
+                .map_err(|e| NodeError::Raft(e.to_string()))?
         {
-            raft.initialize(BTreeSet::from([SINGLE_VOTER_NODE_ID]))
+            let nodes: BTreeMap<u64, BasicNode> = initial_members
+                .iter()
+                .map(|id| {
+                    let addr = config
+                        .raft_peers
+                        .get(id)
+                        .cloned()
+                        .or_else(|| {
+                            (*id == node_id)
+                                .then(|| raft_addr.map(|addr| addr.to_string()))
+                                .flatten()
+                        })
+                        .unwrap_or_default();
+                    (*id, BasicNode::new(addr))
+                })
+                .collect();
+            raft.initialize(nodes)
                 .await
                 .map_err(|e| NodeError::Raft(e.to_string()))?;
         }
-        wait_for_leader(&raft).await?;
+        if is_initial_member {
+            wait_for_leader(&raft).await?;
+        }
 
-        if state_machine.snapshot_view().accounts.is_empty() {
-            seed_raft(&raft, &seed, clock.now_micros().as_micros()).await?;
+        let leader_now = raft.metrics().borrow().current_leader;
+        if is_initial_member
+            && leader_now == Some(node_id)
+            && state_machine.snapshot_view().accounts.is_empty()
+        {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                seed_raft(&raft, &seed, clock.now_micros().as_micros()),
+            )
+            .await
+            .map_err(|_| NodeError::StartupTimeout(10))??;
         }
 
         let snapshot = state_machine.snapshot_view();
@@ -546,10 +698,24 @@ impl NodeService {
             .keys()
             .next()
             .copied()
-            .ok_or(NodeError::NoAccount)?;
+            .unwrap_or_else(|| AccountId::new(1));
+        let initial_wal_entries = log_store.entry_count()? as u64;
+        let initial_snapshot_index = state_machine
+            .snapshot_manifest()?
+            .map(|manifest| manifest.last_log_index)
+            .unwrap_or(0);
         metrics
             .wal_entries
-            .store(log_store.entry_count()? as u64, Ordering::Relaxed);
+            .store(initial_wal_entries, Ordering::Relaxed);
+        metrics
+            .startup_wal_entries
+            .store(initial_wal_entries, Ordering::Relaxed);
+        metrics
+            .startup_snapshot_index
+            .store(initial_snapshot_index, Ordering::Relaxed);
+        metrics
+            .snapshot_last_index
+            .store(initial_snapshot_index, Ordering::Relaxed);
         metrics
             .last_seq
             .store(snapshot.last_seq.get(), Ordering::Relaxed);
@@ -559,6 +725,19 @@ impl NodeService {
             .map(|b| (b.symbol_id, b))
             .collect();
         let command_counter = snapshot.last_seq.get().saturating_add(1).max(1);
+        let open_now_micros = clock.now_micros().as_micros();
+        let compliance = Arc::new(ComplianceStore::open(
+            config.data_dir.join("compliance"),
+            config.audit_retention_days,
+        )?);
+        let subject_id = demo_subject_id(seed.tenant_id, account_id);
+        compliance.ensure_subject(
+            &subject_id,
+            &seed.email,
+            relia_types::Timestamp::from_micros(open_now_micros),
+        )?;
+        let exporter = ProjectionExporter::open(config.data_dir.join("export"))?;
+        let export_checkpoint_seq = Arc::new(AtomicU64::new(exporter.checkpoint().last_seq));
         let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
         tokio::spawn(writer_loop(
             writer_rx,
@@ -566,7 +745,7 @@ impl NodeService {
             log_store.clone(),
             metrics.clone(),
         ));
-        Ok(Arc::new(Self {
+        let service = Arc::new(Self {
             seed,
             account_id,
             raft,
@@ -577,14 +756,30 @@ impl NodeService {
             clock,
             quote_bases,
             session_ttl_micros: config.session_ttl_micros,
-            token_counter: AtomicU64::new(1),
             command_counter: AtomicU64::new(command_counter),
             write_guard: tokio::sync::Mutex::new(()),
             writer_tx,
             last_quote_tick_micros: AtomicU64::new(0),
+            snapshot_every_entries: config.snapshot_every_entries.max(1),
+            compaction_keep_entries: config.compaction_keep_entries,
+            snapshot_interval_micros: config.snapshot_interval_micros,
+            last_snapshot_at_micros: AtomicU64::new(open_now_micros),
+            last_snapshot_index: AtomicU64::new(initial_snapshot_index),
             rpc_calls,
             data_dir: config.data_dir,
-        }))
+            compliance,
+            audit_drain: Arc::new(Mutex::new(())),
+            subject_id,
+            allow_demo_dealing: config.allow_demo_dealing,
+            exporter: Arc::new(Mutex::new(exporter)),
+            export_checkpoint_seq,
+            node_id,
+            raft_addr,
+            raft_server_shutdown: Mutex::new(raft_server_shutdown),
+            raft_server_task: Mutex::new(raft_server_task),
+        });
+        service.sync_committed_audit().await?;
+        Ok(service)
     }
 
     /// Immutable state snapshot for tests and public convenience.
@@ -598,6 +793,17 @@ impl NodeService {
             .map_err(|e| ApiError::new(ErrorCode::Internal, format!("state unavailable: {e}")))?
     }
 
+    fn authorize_desk(&self, session: &Session) -> Result<(), ApiError> {
+        if self.allow_demo_dealing
+            && session.tenant_id == TenantId::new(self.seed.tenant_id)
+            && session.account_ids.contains(&self.account_id)
+        {
+            Ok(())
+        } else {
+            Err(ApiError::from_code(ErrorCode::Forbidden))
+        }
+    }
+
     /// Current Raft leader node id.
     pub fn leader(&self) -> Option<u64> {
         self.raft.metrics().borrow().current_leader
@@ -608,16 +814,269 @@ impl NodeService {
         self.rpc_calls.load(Ordering::Relaxed)
     }
 
-    /// Trigger a state-machine snapshot.
+    /// Configured Raft node id.
+    pub fn node_id(&self) -> u64 {
+        self.node_id
+    }
+
+    /// Bound Raft RPC listen address, when the node has one.
+    pub fn raft_addr(&self) -> Option<SocketAddr> {
+        self.raft_addr
+    }
+
+    /// Last applied Raft log index.
+    pub fn applied_index(&self) -> u64 {
+        self.raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .map(|log_id| log_id.index)
+            .unwrap_or(0)
+    }
+
+    /// Add a learner voter to the Raft cluster and wait for it to catch up.
+    pub async fn add_learner(&self, node_id: u64, addr: &str) -> Result<(), ApiError> {
+        self.raft
+            .add_learner(node_id, BasicNode::new(addr), true)
+            .await
+            .map_err(map_write_error)?;
+        Ok(())
+    }
+
+    /// Commit a new Raft voter membership set.
+    pub async fn change_membership(&self, members: BTreeSet<u64>) -> Result<(), ApiError> {
+        self.raft
+            .change_membership(members, false)
+            .await
+            .map_err(map_write_error)?;
+        Ok(())
+    }
+
+    /// Stop serving Raft RPCs and shut down the local Raft core.
+    pub async fn shutdown(&self) {
+        if let Ok(mut guard) = self.raft_server_shutdown.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
+        }
+        let server_task = self
+            .raft_server_task
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(handle) = server_task {
+            handle.abort();
+            let _ = handle.await;
+        }
+        let _ = self.raft.shutdown().await;
+    }
+
+    /// Trigger a state-machine snapshot, wait for it to land, purge old logs, and update metrics.
     pub async fn trigger_snapshot(&self) -> Result<(), ApiError> {
+        let applied_before = self
+            .state_machine
+            .applied()
+            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("applied unavailable: {e}")))?
+            .0
+            .map(|log_id| log_id.index)
+            .unwrap_or(0);
+        let started = std::time::Instant::now();
         self.raft.trigger().snapshot().await.map_err(|fatal| {
             tracing::error!(error = %fatal, "raft snapshot trigger failed");
             ApiError::from_code(ErrorCode::SnapshotFailed)
+        })?;
+        let completed = self
+            .raft
+            .wait(Some(Duration::from_secs(10)))
+            .metrics(
+                |metrics| {
+                    metrics
+                        .snapshot
+                        .is_some_and(|id| id.index >= applied_before)
+                },
+                "persisted snapshot",
+            )
+            .await
+            .map_err(|err| {
+                tracing::warn!(error = %err, "snapshot did not complete");
+                ApiError::from_code(ErrorCode::SnapshotFailed)
+            })?;
+        let elapsed = started.elapsed().as_micros() as u64;
+        self.metrics
+            .snapshot_seconds_micros
+            .store(elapsed, Ordering::Relaxed);
+        if let Some(snapshot) = completed.snapshot {
+            let previous = self
+                .last_snapshot_index
+                .fetch_max(snapshot.index, Ordering::Relaxed);
+            if snapshot.index > previous {
+                self.metrics.snapshots_total.fetch_add(1, Ordering::Relaxed);
+            }
+            self.metrics
+                .snapshot_last_index
+                .store(snapshot.index, Ordering::Relaxed);
+        }
+        self.last_snapshot_at_micros
+            .store(self.clock.now_micros().as_micros(), Ordering::Relaxed);
+        self.purge_compacted().await?;
+        Ok(())
+    }
+
+    async fn purge_compacted(&self) -> Result<(), ApiError> {
+        let metrics = self.raft.metrics();
+        let Some(snapshot) = metrics.borrow().snapshot else {
+            return Ok(());
+        };
+        let keep = self.compaction_keep_entries;
+        let target = snapshot.index.saturating_sub(keep);
+        if target == 0 {
+            return Ok(());
+        }
+        let purged = self
+            .raft
+            .metrics()
+            .borrow()
+            .purged
+            .map(|log_id| log_id.index)
+            .unwrap_or(0);
+        if purged >= target {
+            return Ok(());
+        }
+        self.raft
+            .trigger()
+            .purge_log(target)
+            .await
+            .map_err(|fatal| {
+                tracing::error!(error = %fatal, "raft log purge failed");
+                ApiError::from_code(ErrorCode::Internal)
+            })?;
+        Ok(())
+    }
+
+    async fn audit(
+        &self,
+        kind: AuditAction,
+        account_id: Option<AccountId>,
+    ) -> Result<(), ApiError> {
+        let ts = self.clock.now_micros();
+        let store = self.compliance.clone();
+        let subject = account_id.map(|_| self.subject_id.clone());
+        tokio::task::spawn_blocking(move || {
+            store.record_action(kind, subject.as_deref(), account_id, ts)
         })
+        .await
+        .map_err(|_| ApiError::from_code(ErrorCode::Unavailable))?
+        .map_err(|err| {
+            tracing::warn!(error = %err, "audit append failed");
+            ApiError::from_code(ErrorCode::Unavailable)
+        })?;
+        Ok(())
+    }
+
+    /// Reconcile the local audit cursor from committed, snapshot-retained deals.
+    pub async fn sync_committed_audit(&self) -> Result<(), NodeError> {
+        let store = self.compliance.clone();
+        let drain = self.audit_drain.clone();
+        let machine = self.state_machine.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = drain
+                .lock()
+                .map_err(|_| NodeError::Compliance("audit drain poisoned".into()))?;
+            let mut last = relia_types::DealId::new(store.last_committed_deal_id()?);
+            let target =
+                machine.with_state(|state| state.deals.last_key_value().map(|(id, _)| *id))?;
+            if let Some(target) = target {
+                while last < target {
+                    let pending = machine.with_state(|state| {
+                        state
+                            .deals
+                            .range((
+                                std::ops::Bound::Excluded(last),
+                                std::ops::Bound::Included(target),
+                            ))
+                            .take(512)
+                            .map(|(_, deal)| deal.clone())
+                            .collect::<Vec<_>>()
+                    })?;
+                    let end = pending
+                        .last()
+                        .ok_or_else(|| {
+                            NodeError::Compliance("committed deal range disappeared".into())
+                        })?
+                        .id;
+                    store.append_committed_deals(&pending)?;
+                    last = end;
+                }
+            }
+            store.append_committed_deals(std::iter::empty())
+        })
+        .await
+        .map_err(|err| NodeError::Compliance(format!("audit task: {err}")))?
+    }
+
+    /// Compliance store handle (tests/operators).
+    pub fn compliance(&self) -> Arc<ComplianceStore> {
+        Arc::clone(&self.compliance)
+    }
+
+    /// Publish committed projections. Call from a blocking thread, not the trade path.
+    pub fn export_projections(&self, sink: &mut dyn SqlSink) -> Result<(usize, u64), ApiError> {
+        let state = self.state_snapshot();
+        let mut exporter = lock_mutex(&self.exporter)?;
+        let ops = exporter.export(&state, sink).map_err(|err| {
+            tracing::warn!(error = %err, "projection export failed");
+            ApiError::from_code(ErrorCode::Internal)
+        })?;
+        self.export_checkpoint_seq
+            .store(exporter.checkpoint().last_seq, Ordering::Relaxed);
+        Ok((ops, exporter.lag(&state)))
+    }
+
+    /// Trigger a snapshot when entry-count or time thresholds are due.
+    pub async fn maybe_snapshot(&self) -> Result<bool, ApiError> {
+        let applied = self
+            .state_machine
+            .applied()
+            .map_err(|e| ApiError::new(ErrorCode::Internal, format!("applied unavailable: {e}")))?
+            .0
+            .map(|log_id| log_id.index)
+            .unwrap_or(0);
+        let snapshot = self.raft.metrics().borrow().snapshot;
+        if let Some(snapshot) = snapshot {
+            let previous = self
+                .last_snapshot_index
+                .fetch_max(snapshot.index, Ordering::Relaxed);
+            if snapshot.index > previous {
+                self.last_snapshot_at_micros
+                    .store(self.clock.now_micros().as_micros(), Ordering::Relaxed);
+                self.metrics.snapshots_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let last_index = self.last_snapshot_index.load(Ordering::Relaxed);
+        let now = self.clock.now_micros().as_micros();
+        let last_time = self.last_snapshot_at_micros.load(Ordering::Relaxed);
+        let due_entries = applied.saturating_sub(last_index) >= self.snapshot_every_entries;
+        let due_time = self.snapshot_interval_micros > 0
+            && applied > last_index
+            && now.saturating_sub(last_time) >= self.snapshot_interval_micros;
+        if due_entries || due_time {
+            self.trigger_snapshot().await?;
+            Ok(true)
+        } else {
+            self.purge_compacted().await?;
+            Ok(false)
+        }
     }
 
     /// Force or lazily refresh synthetic quotes.
     pub async fn tick_quotes(&self, force: bool) -> Result<(), ApiError> {
+        if self.leader() != Some(self.node_id) {
+            return if force {
+                Err(ApiError::from_code(ErrorCode::NotLeader))
+            } else {
+                Ok(())
+            };
+        }
         let now = self.clock.now_micros().as_micros();
         let _guard = self.write_guard.lock().await;
         let last = self.last_quote_tick_micros.load(Ordering::Relaxed);
@@ -794,13 +1253,10 @@ impl NodeService {
         Ok(account)
     }
 
-    fn issue_session(&self, now_micros: u64) -> StoredSession {
-        let counter = self.token_counter.fetch_add(1, Ordering::Relaxed);
-        let mut hasher = Sha256::new();
-        hasher.update(now_micros.to_le_bytes());
-        hasher.update(counter.to_le_bytes());
-        hasher.update(self.seed.email.as_bytes());
-        let token = hex_string(&hasher.finalize()[..24]);
+    fn issue_session(&self, now_micros: u64) -> Result<StoredSession, ApiError> {
+        let mut random = [0; 24];
+        getrandom::fill(&mut random).map_err(|_| ApiError::from_code(ErrorCode::Unavailable))?;
+        let token = hex_string(&random);
         let expires = now_micros.saturating_add(self.session_ttl_micros);
         let session = Session {
             token: token.clone(),
@@ -809,10 +1265,10 @@ impl NodeService {
             account_ids: vec![self.account_id],
             scopes: vec!["read".into(), "trade".into(), "admin".into()],
         };
-        StoredSession {
+        Ok(StoredSession {
             session,
             expires_at_micros: expires,
-        }
+        })
     }
 }
 
@@ -1255,11 +1711,14 @@ impl Backend for NodeService {
         let now = self.clock.now_micros().as_micros();
         if request.email.trim() != self.seed.email || request.password != self.seed.password {
             self.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+            self.audit(AuditAction::LoginFailed, None).await?;
             return Err(ApiError::from_code(ErrorCode::AuthInvalid));
         }
-        let stored = self.issue_session(now);
+        let stored = self.issue_session(now)?;
         let token = stored.session.token.clone();
         let expires = stored.expires_at_micros;
+        self.audit(AuditAction::LoginSucceeded, Some(self.account_id))
+            .await?;
         lock_mutex(&self.sessions)?.insert(token.clone(), stored);
         Ok(LoginResponse {
             token,
@@ -1270,8 +1729,10 @@ impl Backend for NodeService {
     }
 
     async fn logout(&self, token: &str) -> Result<(), ApiError> {
-        let mut sessions = lock_mutex(&self.sessions)?;
-        if sessions.remove(token).is_some() {
+        let removed = lock_mutex(&self.sessions)?.remove(token).is_some();
+        if removed {
+            self.audit(AuditAction::Logout, Some(self.account_id))
+                .await?;
             Ok(())
         } else {
             Err(ApiError::from_code(ErrorCode::AuthInvalid))
@@ -1865,6 +2326,115 @@ impl Backend for NodeService {
         })
     }
 
+    async fn get_exposure(&self, session: &Session) -> Result<Vec<ExposureView>, ApiError> {
+        self.authorize_desk(session)?;
+        let state = self.state_snapshot();
+        if let Some(account_id) = session.account_ids.first() {
+            self.account_for_session(&state, session, *account_id)?;
+        }
+        Ok(relia_core::exposure_matrix(&state)
+            .into_iter()
+            .map(|row| ExposureView {
+                symbol_id: row.symbol_id.get(),
+                symbol: row.symbol,
+                net_qty_minor: row.net_qty_minor,
+                long_qty_minor: row.long_qty_minor,
+                short_qty_minor: row.short_qty_minor,
+                net_notional: row.net_notional.to_string(),
+                accounts_open: row.accounts_open,
+                pending_orders: row.pending_orders,
+                breaker_active: row.breaker_active,
+                breaker_reason: row.breaker_reason,
+            })
+            .collect())
+    }
+
+    async fn get_dealer_queue(&self, session: &Session) -> Result<Vec<DealerQueueView>, ApiError> {
+        self.authorize_desk(session)?;
+        let state = self.state_snapshot();
+        if let Some(account_id) = session.account_ids.first() {
+            self.account_for_session(&state, session, *account_id)?;
+        }
+        Ok(relia_core::dealer_queue(&state)
+            .into_iter()
+            .map(|item| DealerQueueView {
+                rank: item.rank,
+                order_id: item.order_id.get(),
+                account_id: item.account_id.get(),
+                symbol_id: item.symbol_id.get(),
+                side: match item.side {
+                    Side::Buy => "buy".into(),
+                    Side::Sell => "sell".into(),
+                },
+                order_type: match item.order_type {
+                    OrderType::Market => "market".into(),
+                    OrderType::Limit => "limit".into(),
+                    OrderType::Stop => "stop".into(),
+                    OrderType::StopLimit => "stop_limit".into(),
+                },
+                qty: item.qty.to_string(),
+                limit_price: item.limit_price.map(|p| p.to_string()),
+                stop_price: item.stop_price.map(|p| p.to_string()),
+                created_ts_micros: item.created_ts_micros.as_micros(),
+            })
+            .collect())
+    }
+
+    async fn export_personal_data(&self, session: &Session) -> Result<serde_json::Value, ApiError> {
+        self.sync_committed_audit().await.map_err(|err| {
+            tracing::warn!(error = %err, "audit reconciliation failed");
+            ApiError::from_code(ErrorCode::Unavailable)
+        })?;
+        let account_id = session
+            .account_ids
+            .first()
+            .copied()
+            .ok_or_else(|| ApiError::from_code(ErrorCode::AccountNotFound))?;
+        let state = self.state_snapshot();
+        let account = self.account_for_session(&state, session, account_id)?;
+        let account_json = account_view(account);
+        let positions: Vec<_> = account
+            .positions
+            .values()
+            .map(|position| position_view(&state, position))
+            .collect();
+        let mut orders: Vec<_> = state
+            .orders
+            .values()
+            .filter(|order| order.account_id == account_id)
+            .map(|order| order_view(&state, order))
+            .collect();
+        orders.sort_by_key(|order| order.order_id);
+        let subject = self
+            .compliance
+            .export_subject(&self.subject_id, Some(account_id))
+            .map_err(|err| {
+                tracing::warn!(error = %err, "compliance export failed");
+                ApiError::from_code(ErrorCode::Internal)
+            })?;
+        Ok(serde_json::json!({
+            "subject": subject,
+            "account": account_json,
+            "positions": positions,
+            "orders": orders,
+        }))
+    }
+
+    async fn erase_personal_data(&self, session: &Session) -> Result<serde_json::Value, ApiError> {
+        if let Some(account_id) = session.account_ids.first() {
+            let state = self.state_snapshot();
+            self.account_for_session(&state, session, *account_id)?;
+        }
+        let now = self.clock.now_micros();
+        self.compliance
+            .erase_subject(&self.subject_id, now)
+            .map_err(|err| {
+                tracing::warn!(error = %err, "compliance erase failed");
+                ApiError::from_code(ErrorCode::Internal)
+            })?;
+        Ok(serde_json::json!({"erased": true}))
+    }
+
     async fn metrics(&self) -> String {
         self.with_state(|state| {
             refresh_gauges(&self.metrics, state);
@@ -1884,13 +2454,92 @@ impl Backend for NodeService {
                 .wal_entries
                 .store(entries as u64, Ordering::Relaxed);
         }
+        {
+            let raft_metrics = self.raft.metrics();
+            let current = raft_metrics.borrow();
+            self.metrics
+                .raft_term
+                .store(current.current_term, Ordering::Relaxed);
+            self.metrics
+                .raft_log_index
+                .store(current.last_log_index.unwrap_or(0), Ordering::Relaxed);
+            self.metrics.raft_purged_index.store(
+                current.purged.map(|l| l.index).unwrap_or(0),
+                Ordering::Relaxed,
+            );
+            self.metrics.raft_snapshot_index.store(
+                current.snapshot.map(|l| l.index).unwrap_or(0),
+                Ordering::Relaxed,
+            );
+            let leader = current.current_leader.unwrap_or(0);
+            self.metrics.raft_leader.store(leader, Ordering::Relaxed);
+            let previous = self.metrics.last_observed_leader.load(Ordering::Relaxed);
+            if leader != 0 {
+                if previous != 0 && previous != leader {
+                    self.metrics
+                        .raft_leader_changes
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                self.metrics
+                    .last_observed_leader
+                    .store(leader, Ordering::Relaxed);
+            }
+        }
+        self.metrics.snapshot_last_index.store(
+            self.raft
+                .metrics()
+                .borrow()
+                .snapshot
+                .map_or(0, |id| id.index),
+            Ordering::Relaxed,
+        );
+        if let Ok(count) = self.compliance.record_count() {
+            self.metrics.audit_entries.store(count, Ordering::Relaxed);
+        }
+        let state_seq = self
+            .state_machine
+            .with_state(|state| state.last_seq.get())
+            .unwrap_or(0);
+        self.metrics.export_lag_seq.store(
+            state_seq.saturating_sub(self.export_checkpoint_seq.load(Ordering::Relaxed)),
+            Ordering::Relaxed,
+        );
         self.metrics.render()
     }
 
     async fn ready(&self) -> bool {
         let metrics = self.raft.metrics();
         let current = metrics.borrow();
-        current.running_state.is_ok() && current.current_leader == Some(SINGLE_VOTER_NODE_ID)
+        current.running_state.is_ok()
+            && current.current_leader.is_some()
+            && self
+                .state_machine
+                .with_state(|state| state.accounts.contains_key(&self.account_id))
+                .unwrap_or(false)
+    }
+
+    fn record_http_request(&self, route: &str, status: u16, duration_micros: u64) {
+        if let Ok(mut map) = self.metrics.http_requests.lock() {
+            *map.entry((route.to_string(), status)).or_insert(0) += 1;
+        }
+        if let Ok(mut map) = self.metrics.http_request_micros.lock() {
+            let entry = map.entry(route.to_string()).or_insert(0);
+            *entry = entry.saturating_add(duration_micros);
+        }
+    }
+
+    fn record_rate_limited(&self) {
+        self.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_bar_cache(&self, hit: bool) {
+        if hit {
+            self.metrics.bar_cache_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.metrics
+                .bar_cache_misses
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 

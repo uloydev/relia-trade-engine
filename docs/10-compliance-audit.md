@@ -12,6 +12,19 @@
 
 ## 2. Audit journal
 
+Bit 21 records authentication activity and committed deals on each node. Deal records retain the
+recorded wall-clock microseconds and use a strictly increasing logical microsecond stamp. The
+node reconciles committed deals from snapshot-retained state outside the trade ack path, including
+at startup and before personal-data export. There is no clock-discipline or regulatory certification
+claim.
+
+Run `relia-node --audit-export` against a stopped node's `RELIA_DATA_DIR` to verify and export its
+persisted local journal prefix. Local chain checkpoints detect corruption and inconsistent tails;
+they are not a signed or WORM archive. After an abrupt stop, restart and complete deal reconciliation
+before exporting a final prefix. Clear a stale compliance `write.lock` only after verifying that
+the previous writer has stopped. The demo erasure endpoint tombstones the local PII vault entry;
+it does not delete financial evidence, provisioned credentials, or records on other nodes.
+
 - Append-only, **hash-chained** (`hash_i = H(hash_{i-1} || record_i)`) so tampering is detectable.
 - Records: connections, auth events, every command and event, dealer actions, config changes,
   margin/stop-out events, admin balance mutations, symbol/freeze changes.

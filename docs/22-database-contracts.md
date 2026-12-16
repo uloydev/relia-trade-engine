@@ -446,6 +446,10 @@ Frame:
 | 22 | N | payload (versioned postcard bytes) |
 | 22+N | 4 | CRC32C over bytes `[4 .. 22+N]` |
 
+Bit 15 of the record type marks a payload prefix containing the little-endian `u64` Raft leader
+ID. The prefix counts toward payload length and CRC; the rest is the original payload. Old
+unmarked frames imply leader node 1. Upgrade every voter before using multiple leader IDs.
+
 Rules: append-only; fsync before ack (strict default); a torn tail (short frame or bad CRC at
 EOF) is discarded and logged; a CRC mismatch **not** at the tail is `CORRUPT_LOG` (hard fail).
 
@@ -466,8 +470,9 @@ Group commit writes v1 for one drained command and v2 for multi-command batches.
 #### 3.1.2 Metadata file `wal.meta` v2
 
 Raft vote, purged, and committed pointers are stored in two fixed 512-byte slots written
-alternately with `pwrite` and one `fsync` on a single file (no temp file, rename, or directory
-sync). Each slot is:
+alternately with `pwrite` and one `fsync` on an existing file. Creation and legacy conversion
+use durable atomic replacement. An optional postcard suffix stores purged and committed leader
+IDs; without it those IDs default to node 1. Each slot is:
 
 | Offset | Size | Field |
 | --- | --- | --- |
@@ -548,7 +553,7 @@ every mutating command.
 {
   "v": 1,
   "shard_id": 0,
-  "schema_version": 6,
+  "schema_version": 7,
   "last_applied_seq": 9000,
   "last_log_index": 9123,
   "last_log_term": 7,
@@ -593,6 +598,9 @@ one-minute OHLCV bars (`BarClosed`, volume = accepted tick count).
 
 ## 4. Migration and compatibility rules
 
+Schema v7 adds dealing breakers, exposure limits, position modes, and hedge tickets. The node
+can open v1 through v6 snapshots. It defaults the new fields when upcasting older data.
+
 1. **Postgres:** versioned migrations (`migrations/NNNN_*.sql`), expand → backfill → contract.
    Never drop/rename a column in the same release that stops writing it.
 2. **Events:** additive fields only within a version; a version bump requires an upcaster and a
@@ -618,3 +626,17 @@ one-minute OHLCV bars (`BarClosed`, volume = accepted tick count).
 - WAL frame round-trip + fuzz + torn-tail recovery.
 - Command/event JSON validates against the versioned schema.
 - Money columns: no `REAL`/`DOUBLE`/`NUMERIC` in money columns (lint query on catalog).
+
+## 6. SQL projection delivery (Bit 22)
+
+Apply `migrations/0001_trading_projection.sql` to a dedicated projection database. Provision the
+tenant, account, and `account_engine_map` rows before importing batches. SQL-side identities map
+to existing accounts, never guessed IDs.
+
+Set `RELIA_SQL_EXPORT=1` on a standalone node to spool committed projections to
+`$RELIA_DATA_DIR/export/spool`. The exporter publishes a durable SQL transaction before advancing
+its local checkpoint. Use one publisher and one checkpoint per shard and destination. Apply each
+shard's files in filename order with `psql -v ON_ERROR_STOP=1 -f <file>`, stopping on the first
+failure. The database watermark makes retries safe and rejects gaps. Keep pending files until
+database application succeeds. `export_lag_seq` measures spool lag, not database delivery lag.
+To rebuild into a fresh database, start with a fresh export checkpoint and spool.

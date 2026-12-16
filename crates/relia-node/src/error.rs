@@ -23,6 +23,10 @@ pub enum NodeError {
     RaftConfig(String),
     #[error("raft error: {0}")]
     Raft(String),
+    #[error("tls error: {0}")]
+    Tls(String),
+    #[error("compliance error: {0}")]
+    Compliance(String),
     #[error("raft leader was not elected within {0}s")]
     StartupTimeout(u64),
 }

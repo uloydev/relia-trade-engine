@@ -5,7 +5,7 @@ info:
   description: |
     MVP Web API implemented by crates/relia-api and crates/relia-node.
     Money, price, and quantity values are decimal strings (never JSON floats).
-    Mutating endpoints require an Idempotency-Key header.
+    Trading and balance mutations require an Idempotency-Key header.
 servers:
   - url: http://localhost:8080
     description: Local node
@@ -185,6 +185,77 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+
+  /v1/dealing/exposure:
+    get:
+      tags: [admin]
+      summary: Read shard-wide symbol exposure
+      description: Requires explicit operator access. Disabled for the demo identity by default.
+      responses:
+        '200':
+          description: Per-symbol exposure rows with signed net quantity and breaker status
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/dealing/queue:
+    get:
+      tags: [admin]
+      summary: Read pending orders in dealer queue order
+      description: Requires explicit operator access. Disabled for the demo identity by default.
+      responses:
+        '200':
+          description: Pending orders, ranked oldest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/compliance/export:
+    get:
+      tags: [accounts]
+      summary: Export the signed-in subject's local records
+      responses:
+        '200':
+          description: Subject, account, positions, and orders
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/compliance/erase:
+    post:
+      tags: [accounts]
+      summary: Erase the signed-in subject's local PII vault entry
+      description: Retains financial evidence and provisioned credentials.
+      responses:
+        '200':
+          description: Local PII erasure recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [erased]
+                properties:
+                  erased:
+                    type: boolean
+        '401':
+          $ref: '#/components/responses/Unauthorized'
 
   /v1/accounts/{account_id}:
     get:

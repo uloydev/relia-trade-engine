@@ -80,6 +80,34 @@ pub struct QuoteView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExposureView {
+    pub symbol_id: u32,
+    pub symbol: String,
+    pub net_qty_minor: i64,
+    pub long_qty_minor: i64,
+    pub short_qty_minor: i64,
+    pub net_notional: String,
+    pub accounts_open: u32,
+    pub pending_orders: u32,
+    pub breaker_active: bool,
+    pub breaker_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DealerQueueView {
+    pub rank: u32,
+    pub order_id: u64,
+    pub account_id: u64,
+    pub symbol_id: u32,
+    pub side: String,
+    pub order_type: String,
+    pub qty: String,
+    pub limit_price: Option<String>,
+    pub stop_price: Option<String>,
+    pub created_ts_micros: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BarView {
     pub symbol_id: u32,
     pub symbol: String,

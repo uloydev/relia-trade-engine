@@ -5,9 +5,10 @@ use relia_types::{AccountId, ChallengeId, OrderId};
 
 use crate::error::ApiError;
 use crate::model::{
-    AccountView, BarView, ChallengeView, ClosePositionRequest, DepositRequest, LoginRequest,
-    LoginResponse, ModifyOrderRequest, OrderResult, OrderView, PlaceOrderRequest, PositionView,
-    QuoteView, Session, StartChallengeRequest, SymbolView, WithdrawRequest,
+    AccountView, BarView, ChallengeView, ClosePositionRequest, DealerQueueView, DepositRequest,
+    ExposureView, LoginRequest, LoginResponse, ModifyOrderRequest, OrderResult, OrderView,
+    PlaceOrderRequest, PositionView, QuoteView, Session, StartChallengeRequest, SymbolView,
+    WithdrawRequest,
 };
 
 /// Everything the HTTP adapter needs from the node.
@@ -109,4 +110,14 @@ pub trait Backend: Send + Sync + 'static {
     ) -> Result<ChallengeView, ApiError>;
     async fn metrics(&self) -> String;
     async fn ready(&self) -> bool;
+    async fn get_exposure(&self, session: &Session) -> Result<Vec<ExposureView>, ApiError>;
+    async fn get_dealer_queue(&self, session: &Session) -> Result<Vec<DealerQueueView>, ApiError>;
+    async fn export_personal_data(&self, session: &Session) -> Result<serde_json::Value, ApiError>;
+    async fn erase_personal_data(&self, session: &Session) -> Result<serde_json::Value, ApiError>;
+    /// Record one HTTP request completion for edge metrics.
+    fn record_http_request(&self, _route: &str, _status: u16, _duration_micros: u64) {}
+    /// Record one edge rate-limit rejection.
+    fn record_rate_limited(&self) {}
+    /// Record one recent-bar cache hit/miss.
+    fn record_bar_cache(&self, _hit: bool) {}
 }

@@ -37,6 +37,25 @@ pub struct NodeMetrics {
     pub ticks_rejected: AtomicU64,
     pub bars_closed: AtomicU64,
     pub symbols_quarantined: AtomicU64,
+    pub snapshots_total: AtomicU64,
+    pub snapshot_seconds_micros: AtomicU64,
+    pub snapshot_last_index: AtomicU64,
+    pub startup_wal_entries: AtomicU64,
+    pub startup_snapshot_index: AtomicU64,
+    pub raft_term: AtomicU64,
+    pub raft_log_index: AtomicU64,
+    pub raft_purged_index: AtomicU64,
+    pub raft_snapshot_index: AtomicU64,
+    pub raft_leader: AtomicU64,
+    pub raft_leader_changes: AtomicU64,
+    pub rate_limited: AtomicU64,
+    pub bar_cache_hits: AtomicU64,
+    pub bar_cache_misses: AtomicU64,
+    pub audit_entries: AtomicU64,
+    pub export_lag_seq: AtomicU64,
+    pub(crate) http_requests: Mutex<BTreeMap<(String, u16), u64>>,
+    pub(crate) http_request_micros: Mutex<BTreeMap<String, u64>>,
+    pub(crate) last_observed_leader: AtomicU64,
     rejections: Mutex<BTreeMap<String, u64>>,
 }
 
@@ -187,6 +206,118 @@ impl NodeMetrics {
             out,
             "symbols_quarantined {}",
             self.symbols_quarantined.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE snapshots_total counter");
+        let _ = writeln!(
+            out,
+            "snapshots_total {}",
+            self.snapshots_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE snapshot_seconds_micros gauge");
+        let _ = writeln!(
+            out,
+            "snapshot_seconds_micros {}",
+            self.snapshot_seconds_micros.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE snapshot_last_index gauge");
+        let _ = writeln!(
+            out,
+            "snapshot_last_index {}",
+            self.snapshot_last_index.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE startup_wal_entries gauge");
+        let _ = writeln!(
+            out,
+            "startup_wal_entries {}",
+            self.startup_wal_entries.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE startup_snapshot_index gauge");
+        let _ = writeln!(
+            out,
+            "startup_snapshot_index {}",
+            self.startup_snapshot_index.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE raft_term gauge");
+        let _ = writeln!(out, "raft_term {}", self.raft_term.load(Ordering::Relaxed));
+        let _ = writeln!(out, "# TYPE raft_log_index gauge");
+        let _ = writeln!(
+            out,
+            "raft_log_index {}",
+            self.raft_log_index.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE raft_purged_index gauge");
+        let _ = writeln!(
+            out,
+            "raft_purged_index {}",
+            self.raft_purged_index.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE raft_snapshot_index gauge");
+        let _ = writeln!(
+            out,
+            "raft_snapshot_index {}",
+            self.raft_snapshot_index.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE raft_leader gauge");
+        let _ = writeln!(
+            out,
+            "raft_leader {}",
+            self.raft_leader.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE raft_leader_changes_total counter");
+        let _ = writeln!(
+            out,
+            "raft_leader_changes_total {}",
+            self.raft_leader_changes.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE rate_limited_total counter");
+        let _ = writeln!(
+            out,
+            "rate_limited_total {}",
+            self.rate_limited.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE bar_cache_hits_total counter");
+        let _ = writeln!(
+            out,
+            "bar_cache_hits_total {}",
+            self.bar_cache_hits.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE bar_cache_misses_total counter");
+        let _ = writeln!(
+            out,
+            "bar_cache_misses_total {}",
+            self.bar_cache_misses.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE http_requests_total counter");
+        if let Ok(map) = self.http_requests.lock() {
+            for ((route, status), count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "http_requests_total{{route=\"{route}\",status=\"{status}\"}} {count}"
+                );
+            }
+        }
+        let _ = writeln!(out, "# TYPE http_request_seconds_sum counter");
+        if let Ok(map) = self.http_request_micros.lock() {
+            for (route, micros) in map.iter() {
+                let secs = micros / 1_000_000;
+                let frac = micros % 1_000_000;
+                let _ = writeln!(
+                    out,
+                    "http_request_seconds_sum{{route=\"{route}\"}} {secs}.{frac:06}"
+                );
+            }
+        }
+        let _ = writeln!(out, "# TYPE audit_entries gauge");
+        let _ = writeln!(
+            out,
+            "audit_entries {}",
+            self.audit_entries.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE export_lag_seq gauge");
+        let _ = writeln!(
+            out,
+            "export_lag_seq {}",
+            self.export_lag_seq.load(Ordering::Relaxed)
         );
         let _ = writeln!(out, "# TYPE ticks_ingested_total counter");
         let _ = writeln!(

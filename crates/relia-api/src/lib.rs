@@ -4,14 +4,16 @@
 //! [`Backend`], and maps errors to `{ code, message, request_id, retryable }`.
 
 pub mod backend;
+pub mod edge;
 pub mod error;
 pub mod model;
 
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, StatusCode};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
@@ -19,6 +21,7 @@ use relia_types::{AccountId, ChallengeId, OrderId};
 use serde::Deserialize;
 
 pub use backend::Backend;
+pub use edge::{client_ip, mask_ip, EdgeConfig, EdgeRuntime};
 pub use error::{message_for_code, ApiError, ErrorEnvelope};
 pub use model::*;
 
@@ -137,12 +140,70 @@ struct BarsQuery {
 
 async fn bars(
     State(backend): State<Arc<dyn Backend>>,
+    Extension(runtime): Extension<Arc<EdgeRuntime>>,
     headers: HeaderMap,
     Query(query): Query<BarsQuery>,
 ) -> Result<Json<Vec<BarView>>, (StatusCode, Json<ErrorEnvelope>)> {
     let session = session_of(&backend, &headers).await.map_err(map_err)?;
-    backend
+    let cache_key = format!(
+        "{}|{}",
+        query.symbols.as_deref().unwrap_or(""),
+        query.limit.unwrap_or(200)
+    );
+    if let Some(cached) = runtime.cached_bars(&cache_key) {
+        return Ok(Json(cached));
+    }
+    let bars = backend
         .get_bars(&session, query.symbols.as_deref(), query.limit)
+        .await
+        .map_err(map_err)?;
+    runtime.store_bars(cache_key, bars.clone());
+    Ok(Json(bars))
+}
+
+async fn dealing_exposure(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ExposureView>>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
+    backend
+        .get_exposure(&session)
+        .await
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn dealing_queue(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<DealerQueueView>>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
+    backend
+        .get_dealer_queue(&session)
+        .await
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn compliance_export(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
+    backend
+        .export_personal_data(&session)
+        .await
+        .map(Json)
+        .map_err(map_err)
+}
+
+async fn compliance_erase(
+    State(backend): State<Arc<dyn Backend>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorEnvelope>)> {
+    let session = session_of(&backend, &headers).await.map_err(map_err)?;
+    backend
+        .erase_personal_data(&session)
         .await
         .map(Json)
         .map_err(map_err)
@@ -330,9 +391,20 @@ async fn reset_challenge(
         .map_err(map_err)
 }
 
-/// Build the Axum router for the MVP Web API.
+/// Build the Axum router with default edge settings.
 pub fn router(backend: Arc<dyn Backend>) -> Router {
-    Router::new()
+    router_with_edge(backend, EdgeConfig::default())
+}
+
+/// Build the Axum router with edge rate limiting, bar cache, and IP masking.
+pub fn router_with_edge(backend: Arc<dyn Backend>, config: EdgeConfig) -> Router {
+    edge_router(backend, config).0
+}
+
+/// Build the router and return the shared edge runtime for tests/operators.
+pub fn edge_router(backend: Arc<dyn Backend>, config: EdgeConfig) -> (Router, Arc<EdgeRuntime>) {
+    let runtime = Arc::new(EdgeRuntime::new(config, backend.clone()));
+    let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
@@ -341,6 +413,10 @@ pub fn router(backend: Arc<dyn Backend>) -> Router {
         .route("/v1/symbols", get(symbols))
         .route("/v1/quotes", get(quotes))
         .route("/v1/bars", get(bars))
+        .route("/v1/dealing/exposure", get(dealing_exposure))
+        .route("/v1/dealing/queue", get(dealing_queue))
+        .route("/v1/compliance/export", get(compliance_export))
+        .route("/v1/compliance/erase", post(compliance_erase))
         .route("/v1/accounts/{account_id}", get(account))
         .route("/v1/accounts/{account_id}/positions", get(positions))
         .route("/v1/accounts/{account_id}/orders", get(orders))
@@ -361,5 +437,11 @@ pub fn router(backend: Arc<dyn Backend>) -> Router {
         )
         .route("/v1/challenges/{challenge_id}", get(get_challenge))
         .route("/v1/challenges/{challenge_id}/reset", post(reset_challenge))
-        .with_state(backend)
+        .layer(middleware::from_fn_with_state(
+            runtime.clone(),
+            edge::edge_middleware,
+        ))
+        .layer(Extension(runtime.clone()))
+        .with_state(backend);
+    (router, runtime)
 }
