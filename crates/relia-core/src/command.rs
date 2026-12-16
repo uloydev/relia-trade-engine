@@ -2,11 +2,14 @@
 
 use relia_types::{
     AccountId, ChallengeId, ErrorCode, GroupId, Money, OrderId, Price, Qty, ShardId, SymbolId,
-    TenantId,
+    TenantId, TicketId,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::state::{ChallengeRules, OrderType, OverrideConfig, Side, SymbolSpec, TimeInForce};
+use crate::state::{
+    ChallengeRules, OrderType, OverrideConfig, PositionMode, PositionModeScope, Side, SymbolSpec,
+    TimeInForce,
+};
 
 /// Current command envelope version.
 pub const COMMAND_VERSION: u16 = 1;
@@ -155,6 +158,43 @@ pub enum Command {
         config: OverrideConfig,
         reason: String,
     },
+    /// Pause or resume entries globally or per symbol. Exits remain available.
+    SetTradingBreaker {
+        symbol_id: Option<SymbolId>,
+        active: bool,
+        reason: String,
+    },
+    /// Configure the absolute net exposure limit for a symbol.
+    SetExposureLimit {
+        symbol_id: SymbolId,
+        max_net_qty_minor: Option<i64>,
+        reason: String,
+    },
+    /// Set an account override or shard-wide group default. Effective mode changes require
+    /// affected accounts to have no open positions, tickets, or pending orders.
+    ConfigurePositionMode {
+        scope: PositionModeScope,
+        mode: PositionMode,
+        reason: String,
+    },
+    /// Close all or part of one hedging ticket at market.
+    CloseTicket {
+        ticket_id: TicketId,
+        qty: Option<Qty>,
+    },
+    /// Offset equal quantity of opposite tickets on one account and symbol, without spread.
+    CloseBy {
+        ticket_a: TicketId,
+        ticket_b: TicketId,
+    },
+    /// Modify a hedging ticket's attached SL/TP.
+    ModifyTicket {
+        ticket_id: TicketId,
+        sl: Option<Price>,
+        tp: Option<Price>,
+        clear_sl: bool,
+        clear_tp: bool,
+    },
 }
 
 impl Command {
@@ -189,6 +229,12 @@ impl Command {
             Self::ConfigureGroup { .. } => "ConfigureGroup",
             Self::ConfigureBroker { .. } => "ConfigureBroker",
             Self::ConfigureAccountOverrides { .. } => "ConfigureAccountOverrides",
+            Self::SetTradingBreaker { .. } => "SetTradingBreaker",
+            Self::SetExposureLimit { .. } => "SetExposureLimit",
+            Self::ConfigurePositionMode { .. } => "ConfigurePositionMode",
+            Self::CloseTicket { .. } => "CloseTicket",
+            Self::CloseBy { .. } => "CloseBy",
+            Self::ModifyTicket { .. } => "ModifyTicket",
         }
     }
 }

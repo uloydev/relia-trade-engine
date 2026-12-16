@@ -2,7 +2,7 @@
 
 use relia_types::{
     AccountId, ChallengeId, DealId, ErrorCode, GroupId, Money, OrderId, Price, Qty, Seq, ShardId,
-    SymbolId, TenantId, Timestamp, TxnId,
+    SymbolId, TenantId, TicketId, Timestamp, TxnId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -280,5 +280,55 @@ pub enum EventPayload {
         low: Price,
         close: Price,
         volume: u64,
+    },
+    TradingBreakerChanged {
+        symbol_id: Option<SymbolId>,
+        active: bool,
+        reason: String,
+    },
+    ExposureLimitChanged {
+        symbol_id: SymbolId,
+        max_net_qty_minor: Option<i64>,
+        reason: String,
+    },
+    ExposureLimitBreached {
+        symbol_id: SymbolId,
+        net_qty_minor: i64,
+        limit_minor: i64,
+    },
+    PositionModeConfigured {
+        scope: crate::state::PositionModeScope,
+        mode: crate::state::PositionMode,
+        reason: String,
+    },
+    TicketOpened {
+        ticket_id: TicketId,
+        account_id: AccountId,
+        symbol_id: SymbolId,
+        qty: Qty,
+        entry_price: Price,
+        sl: Option<Price>,
+        tp: Option<Price>,
+    },
+    TicketClosed {
+        ticket_id: TicketId,
+        deal_id: DealId,
+        account_id: AccountId,
+        symbol_id: SymbolId,
+        qty: Qty,
+        realized_pnl: Money,
+        reason: String,
+    },
+    TicketsClosedBy {
+        ticket_a: TicketId,
+        ticket_b: TicketId,
+        account_id: AccountId,
+        symbol_id: SymbolId,
+        realized_pnl: Money,
+    },
+    TicketProtectionModified {
+        ticket_id: TicketId,
+        sl: Option<Price>,
+        tp: Option<Price>,
     },
 }

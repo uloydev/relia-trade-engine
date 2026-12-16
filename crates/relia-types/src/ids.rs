@@ -70,6 +70,11 @@ id_type!(
     u64
 );
 id_type!(
+    /// Hedging ticket id allocated by the per-shard counter.
+    TicketId,
+    u64
+);
+id_type!(
     /// Engine ledger entry id allocated by the per-shard counter.
     LedgerId,
     u64

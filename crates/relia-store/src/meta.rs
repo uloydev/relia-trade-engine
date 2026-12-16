@@ -30,6 +30,10 @@ pub struct PersistedMeta {
     pub last_purged_term: Option<u64>,
     pub committed_index: Option<u64>,
     pub committed_term: Option<u64>,
+    #[serde(skip)]
+    pub last_purged_node: Option<u64>,
+    #[serde(skip)]
+    pub committed_node: Option<u64>,
 }
 
 impl PersistedMeta {
@@ -49,6 +53,7 @@ impl PersistedMeta {
     pub fn set_last_purged(&mut self, index: u64, term: u64) {
         self.last_purged_index = Some(index);
         self.last_purged_term = Some(term);
+        self.last_purged_node = None;
     }
 
     /// The last purged log pointer as `(index, term)`.
@@ -60,6 +65,7 @@ impl PersistedMeta {
     pub fn set_committed(&mut self, index: u64, term: u64) {
         self.committed_index = Some(index);
         self.committed_term = Some(term);
+        self.committed_node = None;
     }
 
     /// The committed log pointer as `(index, term)`.
@@ -153,41 +159,44 @@ impl MetaStore {
         if let Some(parent) = self.path.parent() {
             seed_dir(parent)?;
         }
-        let payload = postcard::to_allocvec(meta)
+        let mut payload = postcard::to_allocvec(meta)
             .map_err(|e| StoreError::Serialization(format!("meta encode: {e}")))?;
+        if meta.last_purged_node.is_some() || meta.committed_node.is_some() {
+            payload = postcard::to_extend(&(meta.last_purged_node, meta.committed_node), payload)
+                .map_err(|e| StoreError::Serialization(format!("meta leader encode: {e}")))?;
+        }
         if payload.len() > META_MAX_PAYLOAD {
             return Err(StoreError::Serialization("meta payload too large".into()));
         }
-        let (seq, slot_index) = {
-            let mut cache = self
-                .cache
-                .lock()
-                .map_err(|_| StoreError::Io(std::io::Error::other("meta cache poisoned")))?;
-            if !cache.initialized {
-                let (next_seq, next_slot) = next_slot(&self.path)?;
-                cache.next_seq = next_seq;
-                cache.next_slot = next_slot;
-                cache.initialized = true;
-            }
-            (cache.next_seq, cache.next_slot)
-        };
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| StoreError::Io(std::io::Error::other("meta cache poisoned")))?;
+        if !cache.initialized {
+            let (next_seq, next_slot) = next_slot(&self.path)?;
+            cache.next_seq = next_seq;
+            cache.next_slot = next_slot;
+            cache.initialized = true;
+        }
+        let (seq, slot_index) = (cache.next_seq, cache.next_slot);
         let slot = encode_slot(seq, &payload)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.path)?;
-        if file.metadata()?.len() != META_FILE_LEN as u64 {
-            file.set_len(0)?;
-            file.set_len(META_FILE_LEN as u64)?;
+        let file = match OpenOptions::new().read(true).write(true).open(&self.path) {
+            Ok(file) if file.metadata()?.len() == META_FILE_LEN as u64 => Some(file),
+            Ok(_) => None,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        if let Some(file) = file {
+            pwrite_all(&file, (slot_index * META_SLOT_SIZE) as u64, &slot)?;
+            file.sync_all()?;
+        } else {
+            let mut bytes = vec![0; META_FILE_LEN];
+            let offset = slot_index * META_SLOT_SIZE;
+            bytes[offset..offset + META_SLOT_SIZE].copy_from_slice(&slot);
+            atomic_write(&self.path, &bytes)?;
         }
-        pwrite_all(&file, (slot_index * META_SLOT_SIZE) as u64, &slot)?;
-        file.sync_all()?;
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.next_seq = seq.saturating_add(1);
-            cache.next_slot = 1 - slot_index;
-        }
+        cache.next_seq = seq.saturating_add(1);
+        cache.next_slot = 1 - slot_index;
         Ok(())
     }
 }
@@ -259,8 +268,19 @@ fn decode_slot(slot: &[u8]) -> Option<(u64, PersistedMeta)> {
     if stored != actual {
         return None;
     }
-    let meta =
-        postcard::from_bytes(&slot[META_SLOT_HEADER_LEN..META_SLOT_HEADER_LEN + len]).ok()?;
+    let (mut meta, remainder) = postcard::take_from_bytes::<PersistedMeta>(
+        &slot[META_SLOT_HEADER_LEN..META_SLOT_HEADER_LEN + len],
+    )
+    .ok()?;
+    if !remainder.is_empty() {
+        let ((purged, committed), tail) =
+            postcard::take_from_bytes::<(Option<u64>, Option<u64>)>(remainder).ok()?;
+        if !tail.is_empty() {
+            return None;
+        }
+        meta.last_purged_node = purged;
+        meta.committed_node = committed;
+    }
     Some((seq, meta))
 }
 
@@ -335,7 +355,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> 
     Ok(())
 }
 
-fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
         let file = File::open(dir)?;

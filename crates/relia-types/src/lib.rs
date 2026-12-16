@@ -9,7 +9,7 @@ mod money;
 pub use error::{ErrorCode, Retryable, TypeError};
 pub use ids::{
     AccountId, ChallengeId, DealId, GroupId, LedgerId, OrderId, Seq, ShardId, SymbolId, TenantId,
-    Timestamp, TxnId,
+    TicketId, Timestamp, TxnId,
 };
 pub use money::{Money, Price, Qty, Rounding, MAX_SCALE};
 

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use relia_types::{
-    AccountId, ChallengeId, DealId, ErrorCode, Money, OrderId, Price, Qty, Seq, SymbolId,
+    AccountId, ChallengeId, DealId, ErrorCode, Money, OrderId, Price, Qty, Seq, SymbolId, TicketId,
     Timestamp, TxnId, TypeError,
 };
 
@@ -12,11 +12,11 @@ use crate::command::{Command, CommandEnvelope, CommandResponse, COMMAND_VERSION}
 use crate::event::{EventEnvelope, EventPayload, EVENT_VERSION};
 use crate::risk::{convert_money, round_div, unrealized_pnl, FixedLeverage, MarginModel};
 use crate::state::{
-    Account, AccountStatus, Bar, Challenge, ChallengePhase, ConversionLeg, ConversionRate, Deal,
-    IdempotencyRecord, LedgerAccount, LedgerTransaction, Order, OrderState, OrderType,
-    OverrideConfig, Position, Posting, PriceRounding, QuoteState, RuleCode, Side, State,
-    SymbolSpec, TimeInForce, BAR_INTERVAL_MICROS, FX_STALE_AFTER_MICROS, MONEY_SCALE,
-    STALE_AFTER_MICROS,
+    Account, AccountStatus, Bar, BreakerState, Challenge, ChallengePhase, ConversionLeg,
+    ConversionRate, Deal, HedgeTicket, IdempotencyRecord, LedgerAccount, LedgerTransaction, Order,
+    OrderState, OrderType, OverrideConfig, Position, PositionMode, PositionModeScope, Posting,
+    PriceRounding, QuoteState, RuleCode, Side, State, SymbolSpec, TimeInForce, BAR_INTERVAL_MICROS,
+    FX_STALE_AFTER_MICROS, MONEY_SCALE, STALE_AFTER_MICROS,
 };
 
 /// Result of applying one command.
@@ -166,7 +166,6 @@ fn refresh_position(
     margin_rate: Option<Price>,
 ) -> Result<(), ErrorCode> {
     let mark = mark_price(position.qty, quote);
-    position.last_price = mark;
     let pnl_base = unrealized_pnl(
         position.entry_price,
         mark,
@@ -196,6 +195,7 @@ fn refresh_position(
         }
         None => margin_base,
     };
+    position.last_price = mark;
     position.unrealized_pnl = pnl;
     position.required_margin = margin;
     Ok(())
@@ -428,6 +428,15 @@ fn post_ledger(
     if sum != 0 {
         return Err(TypeError::Overflow);
     }
+    Ok(append_ledger(state, account_id, ts, postings))
+}
+
+fn append_ledger(
+    state: &mut State,
+    account_id: AccountId,
+    ts: Timestamp,
+    postings: Vec<Posting>,
+) -> TxnId {
     let seq = state.last_seq.next().unwrap_or_else(|_| Seq::new(u64::MAX));
     let txn_id = TxnId::from_shard_seq(state.shard_id, seq);
     state.ledger.push(LedgerTransaction {
@@ -436,10 +445,10 @@ fn post_ledger(
         ts_micros: ts,
         postings,
     });
-    Ok(txn_id)
+    txn_id
 }
 
-fn zero_money() -> Money {
+pub(crate) fn zero_money() -> Money {
     Money::try_new(0, MONEY_SCALE).unwrap_or_else(|_| {
         Money::try_new(0, 2).unwrap_or_else(|_| unreachable!("scale 2 is valid"))
     })
@@ -964,14 +973,21 @@ fn apply_set_leverage(
         );
     }
     let old_leverage = account.leverage;
-    // Refresh margin requirements of every open position for this account.
-    let position_keys: Vec<(SymbolId, Position)> = state
-        .accounts
+    let netting = account.positions.into_values().map(|pos| (None, pos));
+    let hedging = state
+        .hedge_by_account
         .get(&account_id)
-        .map(|acc| acc.positions.iter().map(|(k, v)| (*k, v.clone())).collect())
-        .unwrap_or_default();
-    let mut refreshed = Vec::with_capacity(position_keys.len());
-    for (symbol_id, mut pos) in position_keys {
+        .into_iter()
+        .flatten()
+        .filter_map(|id| {
+            state
+                .hedge_tickets
+                .get(id)
+                .map(|ticket| (Some(*id), ticket.position.clone()))
+        });
+    let mut refreshed = Vec::new();
+    for (ticket_id, mut pos) in netting.chain(hedging) {
+        let symbol_id = pos.symbol_id;
         if let (Some(spec), Some(quote)) = (
             state.symbols.get(&symbol_id).cloned(),
             state.quotes.get(&symbol_id).cloned(),
@@ -991,12 +1007,18 @@ fn apply_set_leverage(
                 return (CommandResponse::rejected(code), vec![event]);
             }
         }
-        refreshed.push((symbol_id, pos));
+        refreshed.push((ticket_id, pos));
     }
     if let Some(acc) = state.accounts.get_mut(&account_id) {
         acc.leverage = *leverage;
-        for (symbol_id, pos) in refreshed {
-            acc.positions.insert(symbol_id, pos);
+        for (ticket_id, pos) in refreshed {
+            if let Some(ticket_id) = ticket_id {
+                if let Some(ticket) = state.hedge_tickets.get_mut(&ticket_id) {
+                    ticket.position = pos;
+                }
+            } else {
+                acc.positions.insert(pos.symbol_id, pos);
+            }
         }
     }
     state.recompute_account(account_id);
@@ -1031,6 +1053,8 @@ fn execute_fill(
     deal_order_id: Option<OrderId>,
     requested_price: Option<Price>,
     slippage: Option<Price>,
+    sl: Option<Price>,
+    tp: Option<Price>,
     ts: Timestamp,
     term: u64,
     command_id: &str,
@@ -1057,6 +1081,31 @@ fn execute_fill(
             None => Ok(value),
         }
     };
+    if state.effective_position_mode(account_id) == PositionMode::Hedging {
+        return execute_fill_hedge(
+            state,
+            account_id,
+            symbol_id,
+            side,
+            qty,
+            fill_price,
+            deal_order_id,
+            requested_price,
+            slippage,
+            sl,
+            tp,
+            ts,
+            term,
+            command_id,
+            &spec,
+            &quote,
+            &account,
+            profit_rate,
+            profit_stale,
+            margin_rate,
+            margin_stale,
+        );
+    }
     let signed_fill =
         checked_qty_minor(qty, side.sign()).map_err(|_| ErrorCode::InvalidArgument)?;
     let fill_abs = qty
@@ -1217,8 +1266,18 @@ fn execute_fill(
         }
     };
 
+    let balance = account
+        .balance
+        .checked_add(realized)
+        .map_err(|_| ErrorCode::InvalidArgument)?;
+    let neg = realized
+        .checked_neg()
+        .map_err(|_| ErrorCode::InvalidArgument)?;
     let deal_id = DealId::new(state.next_deal_id);
-    state.next_deal_id = state.next_deal_id.saturating_add(1);
+    let next_deal_id = state
+        .next_deal_id
+        .checked_add(1)
+        .ok_or(ErrorCode::Internal)?;
     // For the opened-position event, ensure the deal id matches the allocated deal.
     let position_event = match position_event {
         EventPayload::PositionOpened {
@@ -1240,9 +1299,6 @@ fn execute_fill(
     let commission = zero_money();
     // Ledger posting for realized P/L.
     if !realized.is_zero() {
-        let neg = realized
-            .checked_neg()
-            .map_err(|_| ErrorCode::InvalidArgument)?;
         let postings = vec![
             Posting {
                 account: LedgerAccount::ClientCash,
@@ -1253,14 +1309,11 @@ fn execute_fill(
                 amount: neg,
             },
         ];
-        let _ = post_ledger(state, account_id, ts, postings).map_err(|_| ErrorCode::Internal)?;
+        append_ledger(state, account_id, ts, postings);
     }
-    let position_after_present = position_after.is_some();
+    state.next_deal_id = next_deal_id;
     if let Some(acc) = state.accounts.get_mut(&account_id) {
-        acc.balance = acc
-            .balance
-            .checked_add(realized)
-            .map_err(|_| ErrorCode::InvalidArgument)?;
+        acc.balance = balance;
         match position_after {
             Some(pos) => {
                 acc.positions.insert(symbol_id, pos);
@@ -1270,18 +1323,7 @@ fn execute_fill(
             }
         }
     }
-    if position_after_present {
-        state
-            .position_holders
-            .entry(symbol_id)
-            .or_default()
-            .insert(account_id);
-    } else if let Some(holders) = state.position_holders.get_mut(&symbol_id) {
-        holders.remove(&account_id);
-        if holders.is_empty() {
-            state.position_holders.remove(&symbol_id);
-        }
-    }
+    sync_position_holder(state, account_id, symbol_id);
     state.recompute_account(account_id);
 
     let deal = Deal {
@@ -1353,6 +1395,164 @@ fn execute_fill(
     if let Some(order_id) = deal_order_id {
         apply_fill_protection_effects(state, order_id, ts, term, command_id, &mut events);
     }
+    enforce_exposure_limit(state, symbol_id, ts, term, command_id, &mut events);
+    Ok((deal, events))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_fill_hedge(
+    state: &mut State,
+    account_id: AccountId,
+    symbol_id: SymbolId,
+    side: Side,
+    qty: Qty,
+    fill_price: Price,
+    deal_order_id: Option<OrderId>,
+    requested_price: Option<Price>,
+    slippage: Option<Price>,
+    sl: Option<Price>,
+    tp: Option<Price>,
+    ts: Timestamp,
+    term: u64,
+    command_id: &str,
+    spec: &SymbolSpec,
+    quote: &QuoteState,
+    account: &Account,
+    profit_rate: Option<Price>,
+    profit_stale: Option<u64>,
+    margin_rate: Option<Price>,
+    margin_stale: Option<u64>,
+) -> Result<(Deal, Vec<EventEnvelope>), ErrorCode> {
+    let signed_fill =
+        checked_qty_minor(qty, side.sign()).map_err(|_| ErrorCode::InvalidArgument)?;
+    let mut position = Position {
+        account_id,
+        symbol_id,
+        qty: signed_fill,
+        entry_price: fill_price,
+        last_price: fill_price,
+        unrealized_pnl: zero_money(),
+        required_margin: zero_money(),
+    };
+    refresh_position(
+        &mut position,
+        spec,
+        quote,
+        account.leverage,
+        profit_rate,
+        margin_rate,
+    )?;
+    let ticket_id = TicketId::new(state.next_ticket_id);
+    let next_ticket_id = state
+        .next_ticket_id
+        .checked_add(1)
+        .ok_or(ErrorCode::Internal)?;
+    let deal_id = DealId::new(state.next_deal_id);
+    let next_deal_id = state
+        .next_deal_id
+        .checked_add(1)
+        .ok_or(ErrorCode::Internal)?;
+    state.next_ticket_id = next_ticket_id;
+    state.next_deal_id = next_deal_id;
+    state.hedge_tickets.insert(
+        ticket_id,
+        HedgeTicket {
+            id: ticket_id,
+            account_id,
+            symbol_id,
+            position,
+            opened_ts_micros: ts,
+            sl,
+            tp,
+        },
+    );
+    state
+        .hedge_by_account
+        .entry(account_id)
+        .or_default()
+        .insert(ticket_id);
+    sync_position_holder(state, account_id, symbol_id);
+    state.recompute_account(account_id);
+    let deal = Deal {
+        id: deal_id,
+        order_id: deal_order_id,
+        account_id,
+        symbol_id,
+        side,
+        qty,
+        price: fill_price,
+        commission: zero_money(),
+        realized_pnl: zero_money(),
+        ts_micros: ts,
+        requested_price,
+        slippage,
+    };
+    state.deals.insert(deal_id, deal.clone());
+    let mut events = Vec::new();
+    if let Some(age_ms) = profit_stale {
+        events.push(emit(
+            state,
+            term,
+            ts,
+            command_id,
+            EventPayload::ConversionRateStale {
+                base_currency: spec.profit_currency.clone(),
+                quote_currency: account.currency.clone(),
+                age_ms,
+            },
+        ));
+    }
+    if let Some(age_ms) = margin_stale {
+        if !spec
+            .margin_currency
+            .eq_ignore_ascii_case(&spec.profit_currency)
+        {
+            events.push(emit(
+                state,
+                term,
+                ts,
+                command_id,
+                EventPayload::ConversionRateStale {
+                    base_currency: spec.margin_currency.clone(),
+                    quote_currency: account.currency.clone(),
+                    age_ms,
+                },
+            ));
+        }
+    }
+    events.push(emit(
+        state,
+        term,
+        ts,
+        command_id,
+        EventPayload::OrderFilled {
+            order_id: deal_order_id.unwrap_or_else(|| OrderId::new(0)),
+            deal_id,
+            account_id,
+            symbol_id,
+            side,
+            qty,
+            price: fill_price,
+            commission: zero_money(),
+            realized_pnl: zero_money(),
+        },
+    ));
+    events.push(emit(
+        state,
+        term,
+        ts,
+        command_id,
+        EventPayload::TicketOpened {
+            ticket_id,
+            account_id,
+            symbol_id,
+            qty: signed_fill,
+            entry_price: fill_price,
+            sl,
+            tp,
+        },
+    ));
+    enforce_exposure_limit(state, symbol_id, ts, term, command_id, &mut events);
     Ok((deal, events))
 }
 
@@ -1424,6 +1624,9 @@ fn apply_place_order(
     {
         return reject(state, ErrorCode::SymbolStale);
     }
+    if trading_breaker_active(state, *symbol_id) {
+        return reject(state, ErrorCode::SymbolFrozen);
+    }
     let Some(quote) = state.quotes.get(symbol_id).cloned() else {
         return reject(state, ErrorCode::SymbolStale);
     };
@@ -1445,7 +1648,14 @@ fn apply_place_order(
         return reject(state, ErrorCode::VolumeStep);
     }
     let fill_price = execution_price(state, account_id, &spec, &quote, *side);
-    if let Err(code) = validate_protective_prices(&spec, *side, *sl, *tp, fill_price, &quote) {
+    if let Err(code) = validate_protective_prices(
+        &spec,
+        *side,
+        *sl,
+        *tp,
+        fill_price,
+        side_quote_price(*side, &quote),
+    ) {
         return reject(state, code);
     }
     let margin = match converted_margin(
@@ -1518,6 +1728,8 @@ fn apply_place_order(
         Some(order_id),
         None,
         None,
+        *sl,
+        *tp,
         ts,
         term,
         &envelope.command_id,
@@ -1964,7 +2176,7 @@ fn validate_protective_prices(
     sl: Option<Price>,
     tp: Option<Price>,
     reference: Price,
-    quote: &QuoteState,
+    current: Price,
 ) -> Result<(), ErrorCode> {
     for price in [sl, tp].into_iter().flatten() {
         if !valid_price(price, spec) {
@@ -1998,7 +2210,6 @@ fn validate_protective_prices(
         }
     }
     if spec.stops_level_ticks > 0 {
-        let current = side_quote_price(side, quote);
         for price in [sl, tp].into_iter().flatten() {
             if price_too_close(price, current, spec) {
                 return Err(ErrorCode::OrderTooClose);
@@ -2335,6 +2546,9 @@ fn apply_fill_protection_effects(
     let Some(order) = state.orders.get(&order_id).cloned() else {
         return;
     };
+    if state.effective_position_mode(order.account_id) == PositionMode::Hedging {
+        return;
+    }
     if order.parent_order_id.is_some() {
         cancel_oco_siblings(
             state,
@@ -2469,6 +2683,10 @@ fn evaluate_pending_order(
         return PendingEval::Pending;
     };
     if !matches!(order.state, OrderState::Pending | OrderState::Active) {
+        return PendingEval::Pending;
+    }
+    // A fill earlier in the same quote can trip the breaker. Protection only reduces risk.
+    if order.parent_order_id.is_none() && trading_breaker_active(state, order.symbol_id) {
         return PendingEval::Pending;
     }
     let Some(spec) = state.symbols.get(&order.symbol_id).cloned() else {
@@ -2641,6 +2859,8 @@ fn evaluate_pending_order(
         Some(order.id),
         requested_price,
         slippage,
+        order.sl,
+        order.tp,
         ts,
         term,
         causation_id,
@@ -2684,6 +2904,9 @@ fn maybe_nbp(
     let Ok(neg_amount) = amount.checked_neg() else {
         return;
     };
+    let Ok(balance) = acc.balance.checked_add(amount) else {
+        return;
+    };
     let postings = vec![
         Posting {
             account: LedgerAccount::ClientCash,
@@ -2698,9 +2921,7 @@ fn maybe_nbp(
         return;
     };
     if let Some(a) = state.accounts.get_mut(&account_id) {
-        if let Ok(balance) = a.balance.checked_add(amount) {
-            a.balance = balance;
-        }
+        a.balance = balance;
     }
     state.recompute_account(account_id);
     let equity_after = state
@@ -2761,7 +2982,10 @@ fn close_position_internal(
     };
     let fill_price = execution_price(state, account_id, &spec, &quote, close_side);
     let order_id = OrderId::new(state.next_order_id);
-    state.next_order_id = state.next_order_id.saturating_add(1);
+    state.next_order_id = state
+        .next_order_id
+        .checked_add(1)
+        .ok_or(ErrorCode::Internal)?;
     let client_order_id = format!("close-{order_id}");
     let order = Order {
         id: order_id,
@@ -2788,6 +3012,7 @@ fn close_position_internal(
         parent_order_id: None,
     };
     insert_order(state, order);
+    let last_seq = state.last_seq;
     let accepted = emit(
         state,
         term,
@@ -2815,6 +3040,8 @@ fn close_position_internal(
         Some(order_id),
         None,
         None,
+        None,
+        None,
         ts,
         term,
         command_id,
@@ -2823,6 +3050,8 @@ fn close_position_internal(
         Ok(v) => v,
         Err(code) => {
             remove_order(state, order_id);
+            state.next_order_id = order_id.get();
+            state.last_seq = last_seq;
             return Err(code);
         }
     };
@@ -2848,8 +3077,13 @@ fn evaluate_account_risk(
 ) {
     let Some((positions_len, level, status, equity, used_margin)) =
         state.accounts.get(&account_id).map(|acc| {
+            let ticket_count = state
+                .hedge_by_account
+                .get(&account_id)
+                .map(|ids| ids.len())
+                .unwrap_or(0);
             (
-                acc.positions.len(),
+                acc.positions.len().saturating_add(ticket_count),
                 acc.margin_level_bps,
                 acc.status,
                 acc.equity,
@@ -2895,7 +3129,52 @@ fn evaluate_account_risk(
         let Some(level_now) = acc_now.margin_level_bps else {
             break;
         };
-        if acc_now.positions.is_empty() || level_now > state.risk.stop_out_target_bps {
+        if level_now > state.risk.stop_out_target_bps {
+            break;
+        }
+        if state.effective_position_mode(account_id) == PositionMode::Hedging {
+            let ticket_ids: Vec<TicketId> = state
+                .hedge_by_account
+                .get(&account_id)
+                .map(|ids| ids.iter().copied().collect())
+                .unwrap_or_default();
+            let Some((ticket_id, symbol_id)) = ticket_ids
+                .iter()
+                .filter_map(|ticket_id| {
+                    state.hedge_tickets.get(ticket_id).map(|ticket| {
+                        (
+                            *ticket_id,
+                            ticket.symbol_id,
+                            ticket.position.unrealized_pnl.minor(),
+                        )
+                    })
+                })
+                .min_by_key(|(id, _, pnl)| (*pnl, id.get()))
+                .map(|(id, symbol, _)| (id, symbol))
+            else {
+                break;
+            };
+            match close_hedge_ticket_internal(
+                state,
+                ticket_id,
+                None,
+                "stop_out",
+                ts,
+                term,
+                causation_id,
+            ) {
+                Ok((deal, close_events)) => {
+                    closed_symbols.push(symbol_id);
+                    if let Ok(sum) = realized_total.checked_add(deal.realized_pnl) {
+                        realized_total = sum;
+                    }
+                    events.extend(close_events);
+                }
+                Err(_) => break,
+            }
+            continue;
+        }
+        if acc_now.positions.is_empty() {
             break;
         }
         let Some((symbol_id, pos)) = acc_now
@@ -2979,6 +3258,20 @@ fn apply_close_position(
             vec![event],
         );
     };
+    if account.tenant_id != envelope.tenant_id {
+        let event = reject_event(state, term, ts, envelope, ErrorCode::TenantMismatch);
+        return (
+            CommandResponse::rejected(ErrorCode::TenantMismatch),
+            vec![event],
+        );
+    }
+    if state.effective_position_mode(account_id) == PositionMode::Hedging {
+        let event = reject_event(state, term, ts, envelope, ErrorCode::UnsupportedOrderType);
+        return (
+            CommandResponse::rejected(ErrorCode::UnsupportedOrderType),
+            vec![event],
+        );
+    }
     let Some(pos) = account.positions.get(symbol_id).cloned() else {
         let event = reject_event(state, term, ts, envelope, ErrorCode::PositionNotFound);
         return (
@@ -3015,7 +3308,7 @@ fn apply_close_position(
     let requested_abs = match qty {
         None => pos_abs,
         Some(q) => {
-            if q.minor() <= 0 {
+            if q.minor() <= 0 || q.scale() != pos.qty.scale() {
                 let event = reject_event(state, term, ts, envelope, ErrorCode::InvalidArgument);
                 return (
                     CommandResponse::rejected(ErrorCode::InvalidArgument),
@@ -3526,6 +3819,909 @@ fn update_bar(
     }
 }
 
+fn trading_breaker_active(state: &State, symbol_id: SymbolId) -> bool {
+    state.trading_halted.is_some() || state.symbol_breakers.contains_key(&symbol_id)
+}
+
+fn enforce_exposure_limit(
+    state: &mut State,
+    symbol_id: SymbolId,
+    ts: Timestamp,
+    term: u64,
+    command_id: &str,
+    events: &mut Vec<EventEnvelope>,
+) {
+    let Some(limit) = state.exposure_limits.get(&symbol_id).copied() else {
+        return;
+    };
+    if state.symbol_breakers.contains_key(&symbol_id) {
+        return;
+    }
+    let (long, short, _) = crate::dealing::exposure_quantities(state, symbol_id);
+    let net = long - short;
+    if net.abs() > i128::from(limit) {
+        let reason = format!("exposure_limit:|{net}|>{limit}");
+        state.symbol_breakers.insert(
+            symbol_id,
+            BreakerState {
+                reason: reason.clone(),
+                set_at_micros: ts,
+            },
+        );
+        events.push(emit(
+            state,
+            term,
+            ts,
+            command_id,
+            EventPayload::ExposureLimitBreached {
+                symbol_id,
+                net_qty_minor: net.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+                limit_minor: limit,
+            },
+        ));
+        events.push(emit(
+            state,
+            term,
+            ts,
+            command_id,
+            EventPayload::TradingBreakerChanged {
+                symbol_id: Some(symbol_id),
+                active: true,
+                reason,
+            },
+        ));
+    }
+}
+
+fn sync_position_holder(state: &mut State, account_id: AccountId, symbol_id: SymbolId) {
+    let has_position = state
+        .accounts
+        .get(&account_id)
+        .and_then(|account| account.positions.get(&symbol_id))
+        .map(|position| !position.qty.is_zero())
+        .unwrap_or(false);
+    let has_ticket = state
+        .hedge_by_account
+        .get(&account_id)
+        .map(|tickets| {
+            tickets.iter().any(|ticket_id| {
+                state
+                    .hedge_tickets
+                    .get(ticket_id)
+                    .map(|ticket| ticket.symbol_id == symbol_id && !ticket.position.qty.is_zero())
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    if has_position || has_ticket {
+        state
+            .position_holders
+            .entry(symbol_id)
+            .or_default()
+            .insert(account_id);
+    } else if let Some(holders) = state.position_holders.get_mut(&symbol_id) {
+        holders.remove(&account_id);
+        if holders.is_empty() {
+            state.position_holders.remove(&symbol_id);
+        }
+    }
+}
+
+fn remove_hedge_ticket(state: &mut State, ticket_id: TicketId) {
+    if let Some(ticket) = state.hedge_tickets.remove(&ticket_id) {
+        if let Some(tickets) = state.hedge_by_account.get_mut(&ticket.account_id) {
+            tickets.remove(&ticket_id);
+            if tickets.is_empty() {
+                state.hedge_by_account.remove(&ticket.account_id);
+            }
+        }
+        sync_position_holder(state, ticket.account_id, ticket.symbol_id);
+    }
+}
+
+fn ticket_exit_reason(ticket: &HedgeTicket, quote: &QuoteState) -> Option<&'static str> {
+    let qty = ticket.position.qty.minor();
+    if qty > 0 {
+        if let Some(sl) = ticket.sl {
+            if quote.bid.minor() <= sl.minor() {
+                return Some("sl");
+            }
+        }
+        if let Some(tp) = ticket.tp {
+            if quote.bid.minor() >= tp.minor() {
+                return Some("tp");
+            }
+        }
+    } else if qty < 0 {
+        if let Some(sl) = ticket.sl {
+            if quote.ask.minor() >= sl.minor() {
+                return Some("sl");
+            }
+        }
+        if let Some(tp) = ticket.tp {
+            if quote.ask.minor() <= tp.minor() {
+                return Some("tp");
+            }
+        }
+    }
+    None
+}
+
+struct PreparedTicketClose {
+    ticket_id: TicketId,
+    remaining: Option<Position>,
+    deal: Deal,
+    contra: Money,
+    stale_rates: [Option<(String, String, u64)>; 2],
+}
+
+fn prepare_ticket_close(
+    state: &State,
+    ticket: &HedgeTicket,
+    requested: Option<Qty>,
+    paired_price: Option<Price>,
+    ts: Timestamp,
+) -> Result<PreparedTicketClose, ErrorCode> {
+    if ticket.position.qty.is_zero() {
+        return Err(ErrorCode::PositionNotFound);
+    }
+    let account_id = ticket.account_id;
+    let symbol_id = ticket.symbol_id;
+    let Some(account) = state.accounts.get(&account_id) else {
+        return Err(ErrorCode::AccountNotFound);
+    };
+    let Some(quote) = state.quotes.get(&symbol_id) else {
+        return Err(ErrorCode::SymbolStale);
+    };
+    if quote.last_update_micros.as_micros() > ts.as_micros()
+        || ts.as_micros() - quote.last_update_micros.as_micros() > STALE_AFTER_MICROS
+    {
+        return Err(ErrorCode::SymbolStale);
+    }
+    let Some(spec) = state.symbols.get(&symbol_id) else {
+        return Err(ErrorCode::SymbolUnknown);
+    };
+    if state
+        .market_states
+        .get(&symbol_id)
+        .map(|market| market.quarantined)
+        .unwrap_or(false)
+    {
+        return Err(ErrorCode::SymbolStale);
+    }
+    let position_abs = ticket
+        .position
+        .qty
+        .minor()
+        .checked_abs()
+        .ok_or(ErrorCode::InvalidArgument)?;
+    let close_abs = match requested {
+        None => position_abs,
+        Some(qty) => {
+            if qty.scale() != ticket.position.qty.scale()
+                || qty.minor() <= 0
+                || qty.minor() > position_abs
+                || (paired_price.is_none()
+                    && qty.minor() != position_abs
+                    && !is_on_step(qty, spec.qty_step))
+            {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            qty.minor()
+        }
+    };
+    let scale = ticket.position.qty.scale();
+    let close_abs_qty = Qty::try_new(close_abs, scale).map_err(|_| ErrorCode::InvalidArgument)?;
+    let close_signed_minor = if ticket.position.qty.minor() > 0 {
+        close_abs
+    } else {
+        -close_abs
+    };
+    let close_signed =
+        Qty::try_new(close_signed_minor, scale).map_err(|_| ErrorCode::InvalidArgument)?;
+    let close_side = if ticket.position.qty.minor() > 0 {
+        Side::Sell
+    } else {
+        Side::Buy
+    };
+    let fill_price =
+        paired_price.unwrap_or_else(|| execution_price(state, account_id, spec, quote, close_side));
+    let (profit_rate, profit_stale) =
+        conversion_rate(state, &spec.profit_currency, &account.currency, ts)?;
+    let realized_base = unrealized_pnl(
+        ticket.position.entry_price,
+        fill_price,
+        close_signed,
+        spec.contract_size,
+        MONEY_SCALE,
+    )
+    .map_err(|_| ErrorCode::InvalidArgument)?;
+    let realized = match profit_rate {
+        Some(rate) => {
+            convert_money(realized_base, rate, MONEY_SCALE).map_err(|_| ErrorCode::Internal)?
+        }
+        None => realized_base,
+    };
+    let contra = realized
+        .checked_neg()
+        .map_err(|_| ErrorCode::InvalidArgument)?;
+    let remaining_minor = ticket.position.qty.minor() - close_signed_minor;
+    let (remaining, margin_stale) = if remaining_minor == 0 {
+        (None, None)
+    } else {
+        let (margin_rate, margin_stale) =
+            conversion_rate(state, &spec.margin_currency, &account.currency, ts)?;
+        let mut updated = ticket.position.clone();
+        updated.qty =
+            Qty::try_new(remaining_minor, scale).map_err(|_| ErrorCode::InvalidArgument)?;
+        refresh_position(
+            &mut updated,
+            spec,
+            quote,
+            account.leverage,
+            profit_rate,
+            margin_rate,
+        )?;
+        (
+            Some(updated),
+            margin_stale.filter(|_| {
+                !spec
+                    .margin_currency
+                    .eq_ignore_ascii_case(&spec.profit_currency)
+            }),
+        )
+    };
+    let deal = Deal {
+        id: DealId::new(0),
+        order_id: None,
+        account_id,
+        symbol_id,
+        side: close_side,
+        qty: close_abs_qty,
+        price: fill_price,
+        commission: zero_money(),
+        realized_pnl: realized,
+        ts_micros: ts,
+        requested_price: None,
+        slippage: None,
+    };
+    Ok(PreparedTicketClose {
+        ticket_id: ticket.id,
+        remaining,
+        deal,
+        contra,
+        stale_rates: [
+            profit_stale.map(|age| (spec.profit_currency.clone(), account.currency.clone(), age)),
+            margin_stale.map(|age| (spec.margin_currency.clone(), account.currency.clone(), age)),
+        ],
+    })
+}
+
+/// Validate the final book before either leg can post cash, change holdings, or emit events.
+fn settle_ticket_closes(
+    state: &mut State,
+    closes: &mut [PreparedTicketClose],
+    reason: &str,
+    ts: Timestamp,
+    term: u64,
+    command_id: &str,
+) -> Result<(Money, Vec<EventEnvelope>), ErrorCode> {
+    let first = closes.first().ok_or(ErrorCode::Internal)?;
+    let (account_id, symbol_id) = (first.deal.account_id, first.deal.symbol_id);
+    let account = state
+        .accounts
+        .get(&account_id)
+        .ok_or(ErrorCode::AccountNotFound)?;
+    let invalid = |_| ErrorCode::InvalidArgument;
+    let realized = closes
+        .iter()
+        .try_fold(zero_money(), |sum, close| {
+            sum.checked_add(close.deal.realized_pnl)
+        })
+        .map_err(invalid)?;
+    let balance = account.balance.checked_add(realized).map_err(invalid)?;
+    let (floating, used) = crate::state::position_totals(
+        account.positions.values().chain(
+            state
+                .hedge_by_account
+                .get(&account_id)
+                .into_iter()
+                .flatten()
+                .filter_map(
+                    |id| match closes.iter().find(|close| close.ticket_id == *id) {
+                        Some(close) => close.remaining.as_ref(),
+                        None => state.hedge_tickets.get(id).map(|ticket| &ticket.position),
+                    },
+                ),
+        ),
+    )
+    .ok_or(ErrorCode::InvalidArgument)?;
+    let equity = balance
+        .checked_add(account.credit)
+        .and_then(|cash| cash.checked_add(floating))
+        .map_err(invalid)?;
+    let free = equity.checked_sub(used).map_err(invalid)?;
+    state
+        .next_deal_id
+        .checked_add(closes.len() as u64)
+        .ok_or(ErrorCode::Internal)?;
+
+    if let Some(account) = state.accounts.get_mut(&account_id) {
+        account.balance = balance;
+        account.floating_pnl = floating;
+        account.used_margin = used;
+        account.equity = equity;
+        account.free_margin = free;
+        account.margin_level_bps = crate::state::margin_level_bps(equity, used);
+    }
+    let mut events = Vec::new();
+    for close in closes {
+        for (base_currency, quote_currency, age_ms) in
+            close.stale_rates.iter_mut().filter_map(Option::take)
+        {
+            events.push(emit(
+                state,
+                term,
+                ts,
+                command_id,
+                EventPayload::ConversionRateStale {
+                    base_currency,
+                    quote_currency,
+                    age_ms,
+                },
+            ));
+        }
+        let deal = &mut close.deal;
+        deal.id = DealId::new(state.next_deal_id);
+        state.next_deal_id += 1;
+        if !deal.realized_pnl.is_zero() {
+            append_ledger(
+                state,
+                account_id,
+                ts,
+                vec![
+                    Posting {
+                        account: LedgerAccount::ClientCash,
+                        amount: deal.realized_pnl,
+                    },
+                    Posting {
+                        account: LedgerAccount::PositionPnl,
+                        amount: close.contra,
+                    },
+                ],
+            );
+        }
+        if let Some(remaining) = close.remaining.take() {
+            if let Some(ticket) = state.hedge_tickets.get_mut(&close.ticket_id) {
+                ticket.position = remaining;
+            }
+        } else {
+            remove_hedge_ticket(state, close.ticket_id);
+        }
+        state.deals.insert(deal.id, deal.clone());
+        events.push(emit(
+            state,
+            term,
+            ts,
+            command_id,
+            EventPayload::TicketClosed {
+                ticket_id: close.ticket_id,
+                deal_id: deal.id,
+                account_id,
+                symbol_id,
+                qty: deal.qty,
+                realized_pnl: deal.realized_pnl,
+                reason: reason.into(),
+            },
+        ));
+    }
+    enforce_exposure_limit(state, symbol_id, ts, term, command_id, &mut events);
+    Ok((realized, events))
+}
+
+fn close_hedge_ticket_internal(
+    state: &mut State,
+    ticket_id: TicketId,
+    requested: Option<Qty>,
+    reason: &str,
+    ts: Timestamp,
+    term: u64,
+    command_id: &str,
+) -> Result<(Deal, Vec<EventEnvelope>), ErrorCode> {
+    let ticket = state
+        .hedge_tickets
+        .get(&ticket_id)
+        .ok_or(ErrorCode::PositionNotFound)?;
+    let mut close = prepare_ticket_close(state, ticket, requested, None, ts)?;
+    let (_, events) = settle_ticket_closes(
+        state,
+        std::slice::from_mut(&mut close),
+        reason,
+        ts,
+        term,
+        command_id,
+    )?;
+    let deal = close.deal;
+    Ok((deal, events))
+}
+
+fn apply_set_trading_breaker(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let Command::SetTradingBreaker {
+        symbol_id,
+        active,
+        reason,
+    } = &envelope.payload
+    else {
+        return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
+    };
+    if envelope.account_id.is_some() {
+        let event = reject_event(state, term, ts, envelope, ErrorCode::Forbidden);
+        return (CommandResponse::rejected(ErrorCode::Forbidden), vec![event]);
+    }
+    if let Some(symbol_id) = symbol_id {
+        if !state.symbols.contains_key(symbol_id) {
+            let event = reject_event(state, term, ts, envelope, ErrorCode::SymbolUnknown);
+            return (
+                CommandResponse::rejected(ErrorCode::SymbolUnknown),
+                vec![event],
+            );
+        }
+    }
+    if *active {
+        let breaker = BreakerState {
+            reason: reason.clone(),
+            set_at_micros: ts,
+        };
+        match symbol_id {
+            Some(symbol_id) => {
+                state.symbol_breakers.insert(*symbol_id, breaker);
+            }
+            None => state.trading_halted = Some(breaker),
+        }
+    } else {
+        match symbol_id {
+            Some(symbol_id) => {
+                state.symbol_breakers.remove(symbol_id);
+            }
+            None => state.trading_halted = None,
+        }
+    }
+    let event = emit(
+        state,
+        term,
+        ts,
+        &envelope.command_id,
+        EventPayload::TradingBreakerChanged {
+            symbol_id: *symbol_id,
+            active: *active,
+            reason: reason.clone(),
+        },
+    );
+    let mut events = vec![event];
+    if let (Some(symbol_id), false) = (symbol_id, active) {
+        enforce_exposure_limit(
+            state,
+            *symbol_id,
+            ts,
+            term,
+            &envelope.command_id,
+            &mut events,
+        );
+    }
+    (CommandResponse::accepted(), events)
+}
+
+fn apply_set_exposure_limit(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let Command::SetExposureLimit {
+        symbol_id,
+        max_net_qty_minor,
+        reason,
+    } = &envelope.payload
+    else {
+        return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
+    };
+    if envelope.account_id.is_some() {
+        let event = reject_event(state, term, ts, envelope, ErrorCode::Forbidden);
+        return (CommandResponse::rejected(ErrorCode::Forbidden), vec![event]);
+    }
+    if !state.symbols.contains_key(symbol_id) {
+        let event = reject_event(state, term, ts, envelope, ErrorCode::SymbolUnknown);
+        return (
+            CommandResponse::rejected(ErrorCode::SymbolUnknown),
+            vec![event],
+        );
+    }
+    if let Some(limit) = max_net_qty_minor {
+        if *limit <= 0 {
+            let event = reject_event(state, term, ts, envelope, ErrorCode::InvalidArgument);
+            return (
+                CommandResponse::rejected(ErrorCode::InvalidArgument),
+                vec![event],
+            );
+        }
+        state.exposure_limits.insert(*symbol_id, *limit);
+    } else {
+        state.exposure_limits.remove(symbol_id);
+    }
+    let event = emit(
+        state,
+        term,
+        ts,
+        &envelope.command_id,
+        EventPayload::ExposureLimitChanged {
+            symbol_id: *symbol_id,
+            max_net_qty_minor: *max_net_qty_minor,
+            reason: reason.clone(),
+        },
+    );
+    let mut events = vec![event];
+    enforce_exposure_limit(
+        state,
+        *symbol_id,
+        ts,
+        term,
+        &envelope.command_id,
+        &mut events,
+    );
+    (CommandResponse::accepted(), events)
+}
+
+fn position_mode_change_blocked(state: &State, account: &Account, mode: PositionMode) -> bool {
+    state.effective_position_mode(account.id) != mode
+        && (account
+            .positions
+            .values()
+            .any(|position| !position.qty.is_zero())
+            || state
+                .hedge_by_account
+                .get(&account.id)
+                .is_some_and(|tickets| !tickets.is_empty())
+            || state.pending_by_symbol.values().flatten().any(|id| {
+                state
+                    .orders
+                    .get(id)
+                    .is_some_and(|order| order.account_id == account.id)
+            }))
+}
+
+fn apply_configure_position_mode(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let Command::ConfigurePositionMode {
+        scope,
+        mode,
+        reason,
+    } = &envelope.payload
+    else {
+        return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
+    };
+    let reject = |state: &mut State, code: ErrorCode| {
+        let event = reject_event(state, term, ts, envelope, code);
+        (CommandResponse::rejected(code), vec![event])
+    };
+    match scope {
+        PositionModeScope::Account(account_id) => {
+            let Some(account) = state.accounts.get(account_id) else {
+                return reject(state, ErrorCode::AccountNotFound);
+            };
+            if envelope.account_id.is_some_and(|id| id != *account_id) {
+                return reject(state, ErrorCode::AccountNotFound);
+            }
+            if account.tenant_id != envelope.tenant_id {
+                return reject(state, ErrorCode::TenantMismatch);
+            }
+            if position_mode_change_blocked(state, account, *mode) {
+                return reject(state, ErrorCode::InvalidArgument);
+            }
+            state.position_modes.insert(*account_id, *mode);
+        }
+        PositionModeScope::Group(group_id) => {
+            if envelope.account_id.is_some() {
+                return reject(state, ErrorCode::Forbidden);
+            }
+            let members = state
+                .accounts
+                .values()
+                .filter(|account| account.group_id == *group_id);
+            if members
+                .clone()
+                .any(|account| account.tenant_id != envelope.tenant_id)
+            {
+                return reject(state, ErrorCode::TenantMismatch);
+            }
+            if members
+                .filter(|account| !state.position_modes.contains_key(&account.id))
+                .any(|account| position_mode_change_blocked(state, account, *mode))
+            {
+                return reject(state, ErrorCode::InvalidArgument);
+            }
+            state.group_position_modes.insert(*group_id, *mode);
+        }
+    }
+    let event = emit(
+        state,
+        term,
+        ts,
+        &envelope.command_id,
+        EventPayload::PositionModeConfigured {
+            scope: *scope,
+            mode: *mode,
+            reason: reason.clone(),
+        },
+    );
+    (CommandResponse::accepted(), vec![event])
+}
+
+fn apply_close_ticket(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let Command::CloseTicket { ticket_id, qty } = &envelope.payload else {
+        return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
+    };
+    let reject = |state: &mut State, code: ErrorCode| {
+        let event = reject_event(state, term, ts, envelope, code);
+        (CommandResponse::rejected(code), vec![event])
+    };
+    let account_id = match owned_ticket(state, envelope, *ticket_id) {
+        Ok(ticket) => ticket.account_id,
+        Err(code) => return reject(state, code),
+    };
+    let (deal, mut events) = match close_hedge_ticket_internal(
+        state,
+        *ticket_id,
+        *qty,
+        "close_ticket",
+        ts,
+        term,
+        &envelope.command_id,
+    ) {
+        Ok(value) => value,
+        Err(code) => return reject(state, code),
+    };
+    maybe_nbp(
+        state,
+        account_id,
+        ts,
+        term,
+        &envelope.command_id,
+        &mut events,
+    );
+    evaluate_challenges_for_account(
+        state,
+        account_id,
+        ts,
+        term,
+        &envelope.command_id,
+        &mut events,
+    );
+    let mut response = CommandResponse::accepted();
+    response.account_id = Some(account_id);
+    response.deal_id = Some(deal.id);
+    response.fill_price = Some(deal.price);
+    response.filled_qty = Some(deal.qty);
+    response.realized_pnl = Some(deal.realized_pnl);
+    fill_response_account_fields(state, account_id, &mut response);
+    (response, events)
+}
+
+fn owned_ticket<'a>(
+    state: &'a State,
+    envelope: &CommandEnvelope,
+    id: TicketId,
+) -> Result<&'a HedgeTicket, ErrorCode> {
+    let ticket = state
+        .hedge_tickets
+        .get(&id)
+        .filter(|ticket| Some(ticket.account_id) == envelope.account_id)
+        .ok_or(ErrorCode::PositionNotFound)?;
+    let account = state
+        .accounts
+        .get(&ticket.account_id)
+        .ok_or(ErrorCode::AccountNotFound)?;
+    if account.tenant_id != envelope.tenant_id {
+        return Err(ErrorCode::TenantMismatch);
+    }
+    Ok(ticket)
+}
+
+fn apply_close_by(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let Command::CloseBy { ticket_a, ticket_b } = &envelope.payload else {
+        return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
+    };
+    let reject = |state: &mut State, code: ErrorCode| {
+        let event = reject_event(state, term, ts, envelope, code);
+        (CommandResponse::rejected(code), vec![event])
+    };
+    if ticket_a == ticket_b {
+        return reject(state, ErrorCode::InvalidArgument);
+    }
+    let (a, b) = match owned_ticket(state, envelope, *ticket_a)
+        .and_then(|a| owned_ticket(state, envelope, *ticket_b).map(|b| (a, b)))
+    {
+        Ok(pair) => pair,
+        Err(code) => return reject(state, code),
+    };
+    if a.symbol_id != b.symbol_id
+        || a.position.qty.scale() != b.position.qty.scale()
+        || a.position.qty.minor().signum() * b.position.qty.minor().signum() != -1
+    {
+        return reject(state, ErrorCode::InvalidArgument);
+    }
+    let pair_abs = a
+        .position
+        .qty
+        .minor()
+        .checked_abs()
+        .unwrap_or(0)
+        .min(b.position.qty.minor().checked_abs().unwrap_or(0));
+    let Ok(pair_qty) = Qty::try_new(pair_abs, a.position.qty.scale()) else {
+        return reject(state, ErrorCode::InvalidArgument);
+    };
+    let (account_id, symbol_id) = (a.account_id, a.symbol_id);
+    // Both legs settle at the second ticket's entry. The offset pays no market spread.
+    let price = Some(b.position.entry_price);
+    let mut closes =
+        match prepare_ticket_close(state, a, Some(pair_qty), price, ts).and_then(|close_a| {
+            prepare_ticket_close(state, b, Some(pair_qty), price, ts)
+                .map(|close_b| [close_a, close_b])
+        }) {
+            Ok(closes) => closes,
+            Err(code) => return reject(state, code),
+        };
+    let (realized_total, mut events) = match settle_ticket_closes(
+        state,
+        &mut closes,
+        "close_by",
+        ts,
+        term,
+        &envelope.command_id,
+    ) {
+        Ok(value) => value,
+        Err(code) => return reject(state, code),
+    };
+    events.push(emit(
+        state,
+        term,
+        ts,
+        &envelope.command_id,
+        EventPayload::TicketsClosedBy {
+            ticket_a: *ticket_a,
+            ticket_b: *ticket_b,
+            account_id,
+            symbol_id,
+            realized_pnl: realized_total,
+        },
+    ));
+    maybe_nbp(
+        state,
+        account_id,
+        ts,
+        term,
+        &envelope.command_id,
+        &mut events,
+    );
+    evaluate_challenges_for_account(
+        state,
+        account_id,
+        ts,
+        term,
+        &envelope.command_id,
+        &mut events,
+    );
+    let mut response = CommandResponse::accepted();
+    response.account_id = Some(account_id);
+    response.filled_qty = Some(pair_qty);
+    response.realized_pnl = Some(realized_total);
+    fill_response_account_fields(state, account_id, &mut response);
+    (response, events)
+}
+
+fn apply_modify_ticket(
+    state: &mut State,
+    envelope: &CommandEnvelope,
+    ts: Timestamp,
+    term: u64,
+) -> (CommandResponse, Vec<EventEnvelope>) {
+    let Command::ModifyTicket {
+        ticket_id,
+        sl,
+        tp,
+        clear_sl,
+        clear_tp,
+    } = &envelope.payload
+    else {
+        return (CommandResponse::rejected(ErrorCode::Internal), Vec::new());
+    };
+    let reject = |state: &mut State, code: ErrorCode| {
+        let event = reject_event(state, term, ts, envelope, code);
+        (CommandResponse::rejected(code), vec![event])
+    };
+    let ticket = match owned_ticket(state, envelope, *ticket_id) {
+        Ok(ticket) => ticket,
+        Err(code) => return reject(state, code),
+    };
+    if (*clear_sl && sl.is_some())
+        || (*clear_tp && tp.is_some())
+        || (sl.is_none() && tp.is_none() && !clear_sl && !clear_tp)
+    {
+        return reject(state, ErrorCode::InvalidArgument);
+    }
+    if sl.is_some() || tp.is_some() {
+        let Some(spec) = state.symbols.get(&ticket.symbol_id) else {
+            return reject(state, ErrorCode::SymbolUnknown);
+        };
+        let Some(quote) = state.quotes.get(&ticket.symbol_id) else {
+            return reject(state, ErrorCode::SymbolStale);
+        };
+        if quote.last_update_micros > ts
+            || ts.as_micros() - quote.last_update_micros.as_micros() > STALE_AFTER_MICROS
+            || state
+                .market_states
+                .get(&ticket.symbol_id)
+                .is_some_and(|market| market.quarantined)
+        {
+            return reject(state, ErrorCode::SymbolStale);
+        }
+        let side = if ticket.position.qty.minor() > 0 {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
+        let mark = mark_price(ticket.position.qty, quote);
+        if let Err(code) = validate_protective_prices(spec, side, *sl, *tp, mark, mark) {
+            return reject(state, code);
+        }
+    }
+    let Some(ticket) = state.hedge_tickets.get_mut(ticket_id) else {
+        return reject(state, ErrorCode::PositionNotFound);
+    };
+    if *clear_sl {
+        ticket.sl = None;
+    } else if sl.is_some() {
+        ticket.sl = *sl;
+    }
+    if *clear_tp {
+        ticket.tp = None;
+    } else if tp.is_some() {
+        ticket.tp = *tp;
+    }
+    let new_sl = ticket.sl;
+    let new_tp = ticket.tp;
+    let event = emit(
+        state,
+        term,
+        ts,
+        &envelope.command_id,
+        EventPayload::TicketProtectionModified {
+            ticket_id: *ticket_id,
+            sl: new_sl,
+            tp: new_tp,
+        },
+    );
+    (CommandResponse::accepted(), vec![event])
+}
+
 fn apply_record_quote(
     state: &mut State,
     envelope: &CommandEnvelope,
@@ -3553,7 +4749,8 @@ fn apply_record_quote(
     let valid = *accepted
         && bid.is_positive()
         && ask.is_positive()
-        && bid.scale() == ask.scale()
+        && bid.scale() == spec.price_scale
+        && ask.scale() == spec.price_scale
         && bid <= ask;
     if !valid {
         let mut events = vec![emit(
@@ -3718,6 +4915,58 @@ fn apply_record_quote(
             if let Ok((profit_rate, margin_rate)) =
                 position_conversion_rates(state, &spec, &currency, ts)
             {
+                if let Some(ids) = state.hedge_by_account.get(&account_id) {
+                    let protection_open = !spec.frozen
+                        && !quarantined
+                        && effective_calendar(state, account_id, &spec).is_open(ts);
+                    let mut exits = Vec::new();
+                    for ticket_id in ids {
+                        if let Some(ticket) = state
+                            .hedge_tickets
+                            .get_mut(ticket_id)
+                            .filter(|ticket| ticket.symbol_id == *symbol_id)
+                        {
+                            let _ = refresh_position(
+                                &mut ticket.position,
+                                &spec,
+                                &quote,
+                                leverage,
+                                profit_rate,
+                                margin_rate,
+                            );
+                            if protection_open {
+                                if let Some(reason) = ticket_exit_reason(ticket, &quote) {
+                                    exits.push((*ticket_id, reason));
+                                }
+                            }
+                        }
+                    }
+                    let mut closed = false;
+                    for (ticket_id, reason) in exits {
+                        if let Ok((_deal, close_events)) = close_hedge_ticket_internal(
+                            state,
+                            ticket_id,
+                            None,
+                            reason,
+                            ts,
+                            term,
+                            &envelope.command_id,
+                        ) {
+                            closed = true;
+                            events.extend(close_events);
+                        }
+                    }
+                    if closed {
+                        maybe_nbp(
+                            state,
+                            account_id,
+                            ts,
+                            term,
+                            &envelope.command_id,
+                            &mut events,
+                        );
+                    }
+                }
                 if let Some(account) = state.accounts.get_mut(&account_id) {
                     if let Some(position) = account.positions.get_mut(symbol_id) {
                         let _ = refresh_position(
@@ -4129,6 +5378,9 @@ fn apply_place_order_v2(
     {
         return reject(state, ErrorCode::SymbolStale);
     }
+    if trading_breaker_active(state, *symbol_id) {
+        return reject(state, ErrorCode::SymbolFrozen);
+    }
     let Some(quote) = state.quotes.get(symbol_id).cloned() else {
         return reject(state, ErrorCode::SymbolStale);
     };
@@ -4168,7 +5420,14 @@ fn apply_place_order_v2(
         }
     }
     let reference = reference_price(*limit_price, *stop_price, *side, &quote);
-    if let Err(code) = validate_protective_prices(&spec, *side, *sl, *tp, reference, &quote) {
+    if let Err(code) = validate_protective_prices(
+        &spec,
+        *side,
+        *sl,
+        *tp,
+        reference,
+        side_quote_price(*side, &quote),
+    ) {
         return reject(state, code);
     }
     let margin = match converted_margin(
@@ -4250,6 +5509,8 @@ fn apply_place_order_v2(
             Some(order_id),
             None,
             None,
+            *sl,
+            *tp,
             ts,
             term,
             &envelope.command_id,
@@ -4538,6 +5799,9 @@ fn apply_modify_order_inner(
     if let Err(code) = check_freeze_level(state, &order, &quote) {
         return reject(state, code);
     }
+    if trading_breaker_active(state, order.symbol_id) {
+        return reject(state, ErrorCode::SymbolFrozen);
+    }
     let new_qty = qty.unwrap_or(order.qty);
     if new_qty.minor() <= 0 {
         return reject(state, ErrorCode::VolumeBelowMin);
@@ -4609,9 +5873,14 @@ fn apply_modify_order_inner(
     } else {
         tp_update.or(order.tp)
     };
-    if let Err(code) =
-        validate_protective_prices(&spec, order.side, new_sl, new_tp, reference, &quote)
-    {
+    if let Err(code) = validate_protective_prices(
+        &spec,
+        order.side,
+        new_sl,
+        new_tp,
+        reference,
+        side_quote_price(order.side, &quote),
+    ) {
         return reject(state, code);
     }
     let margin = match converted_margin(
@@ -4857,6 +6126,14 @@ pub fn apply_command(
         Command::ConfigureAccountOverrides { .. } => {
             apply_configure_account_overrides(state, envelope, ts, term)
         }
+        Command::SetTradingBreaker { .. } => apply_set_trading_breaker(state, envelope, ts, term),
+        Command::SetExposureLimit { .. } => apply_set_exposure_limit(state, envelope, ts, term),
+        Command::ConfigurePositionMode { .. } => {
+            apply_configure_position_mode(state, envelope, ts, term)
+        }
+        Command::CloseTicket { .. } => apply_close_ticket(state, envelope, ts, term),
+        Command::CloseBy { .. } => apply_close_by(state, envelope, ts, term),
+        Command::ModifyTicket { .. } => apply_modify_ticket(state, envelope, ts, term),
     };
     events.append(&mut command_events);
     cancel_pending_for_inactive_accounts(state, ts, term, &envelope.command_id, &mut events);

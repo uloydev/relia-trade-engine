@@ -1,7 +1,6 @@
 //! openraft 0.9 storage adapters over the framed WAL and snapshot store.
 //!
-//! The single-voter MVP uses node id `1`. The WAL frame carries `(seq, term, record_type, payload)`
-//! per `docs/22`; the leader node id in `LogId` is reconstructed as `SINGLE_VOTER_NODE_ID`.
+//! Legacy single-voter records omit leader identity and imply node 1.
 
 use std::fmt::Debug;
 use std::io::Cursor;
@@ -62,26 +61,42 @@ fn decode_err(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn log_id_from_parts(index: u64, term: u64) -> LogId<u64> {
-    LogId::new(CommittedLeaderId::new(term, SINGLE_VOTER_NODE_ID), index)
+    durable_log_id(index, term, None)
+}
+
+fn durable_log_id(index: u64, term: u64, node_id: Option<u64>) -> LogId<u64> {
+    LogId::new(
+        CommittedLeaderId::new(term, node_id.unwrap_or(SINGLE_VOTER_NODE_ID)),
+        index,
+    )
+}
+
+fn wal_log_id(entry: &WalEntry) -> LogId<u64> {
+    durable_log_id(entry.seq.get(), entry.term, entry.leader_node_id)
 }
 
 fn entry_to_wal(entry: Entry<ReliaRaftConfig>) -> Result<WalEntry, StoreError> {
     let seq = Seq::new(entry.log_id.index);
     let term = entry.log_id.leader_id.term;
-    match entry.payload {
-        EntryPayload::Blank => Ok(WalEntry::new(seq, term, RecordType::Noop, Vec::new())),
-        EntryPayload::Normal(data) => Ok(WalEntry::new(seq, term, RecordType::Command, data)),
+    let (kind, payload) = match entry.payload {
+        EntryPayload::Blank => (RecordType::Noop, Vec::new()),
+        EntryPayload::Normal(data) => (RecordType::Command, data),
         EntryPayload::Membership(membership) => {
             let payload = postcard::to_allocvec(&membership)
                 .map_err(|e| StoreError::Serialization(format!("membership encode: {e}")))?;
-            Ok(WalEntry::new(seq, term, RecordType::Membership, payload))
+            (RecordType::Membership, payload)
         }
-    }
+    };
+    let mut frame = WalEntry::new(seq, term, kind, payload);
+    let leader = entry.log_id.leader_id.node_id;
+    frame.leader_node_id = (leader != SINGLE_VOTER_NODE_ID).then_some(leader);
+    Ok(frame)
 }
 
 fn wal_to_entry(entry: WalEntry) -> Result<Entry<ReliaRaftConfig>, StoreError> {
-    let log_id = log_id_from_parts(entry.seq.get(), entry.term);
+    let log_id = wal_log_id(&entry);
     let payload = match entry.record_type {
         RecordType::Command => EntryPayload::Normal(entry.payload),
         RecordType::Noop | RecordType::SnapshotMarker => EntryPayload::Blank,
@@ -122,9 +137,12 @@ impl WalLogStore {
     pub fn open(dir: impl AsRef<Path>, shard_id: u32) -> Result<Self, StoreError> {
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir)?;
-        let wal = Wal::open(dir.join("wal.log"), shard_id)?;
         let meta_store = MetaStore::new(dir.join("wal.meta"));
         let meta = meta_store.load()?;
+        let mut wal = Wal::open(dir.join("wal.log"), shard_id)?;
+        if let Some((index, _)) = meta.last_purged() {
+            wal.purge_upto(Seq::new(index))?;
+        }
         Ok(Self {
             inner: Arc::new(Mutex::new(LogInner {
                 wal,
@@ -155,6 +173,12 @@ impl WalLogStore {
     /// Whether the WAL uses the pre-openraft direct-loop layout.
     pub fn is_legacy_wal(&self) -> Result<bool, StoreError> {
         let inner = lock(&self.inner)?;
+        if inner.meta.vote().is_some()
+            || inner.meta.committed().is_some()
+            || inner.meta.last_purged().is_some()
+        {
+            return Ok(false);
+        }
         Ok(inner
             .wal
             .entries()
@@ -209,9 +233,9 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
         let last_purged_log_id = inner
             .meta
             .last_purged()
-            .map(|(index, term)| log_id_from_parts(index, term));
+            .map(|(index, term)| durable_log_id(index, term, inner.meta.last_purged_node));
         let last_log_id = match inner.wal.entries().last() {
-            Some(entry) => Some(log_id_from_parts(entry.seq.get(), entry.term)),
+            Some(entry) => Some(wal_log_id(entry)),
             None => last_purged_log_id,
         };
         Ok(LogState {
@@ -254,23 +278,25 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
         let mut inner =
             lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))?;
         inner.save_committed_calls = inner.save_committed_calls.saturating_add(1);
-        let changed = match committed {
-            Some(log_id) => {
-                inner.meta.committed_index != Some(log_id.index)
-                    || inner.meta.committed_term != Some(log_id.leader_id.term)
-            }
-            None => inner.meta.committed_index.is_some() || inner.meta.committed_term.is_some(),
-        };
-        if !changed {
+        let old = inner
+            .meta
+            .committed()
+            .map(|(index, term)| durable_log_id(index, term, inner.meta.committed_node));
+        if old == committed {
             return Ok(());
         }
         match committed {
-            Some(log_id) => inner
-                .meta
-                .set_committed(log_id.index, log_id.leader_id.term),
+            Some(log_id) => {
+                let node = log_id.leader_id.node_id;
+                inner
+                    .meta
+                    .set_committed(log_id.index, log_id.leader_id.term);
+                inner.meta.committed_node = (node != SINGLE_VOTER_NODE_ID).then_some(node);
+            }
             None => {
                 inner.meta.committed_index = None;
                 inner.meta.committed_term = None;
+                inner.meta.committed_node = None;
             }
         }
         persist_meta(&mut inner).map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))
@@ -282,7 +308,7 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
         Ok(inner
             .meta
             .committed()
-            .map(|(index, term)| log_id_from_parts(index, term)))
+            .map(|(index, term)| durable_log_id(index, term, inner.meta.committed_node)))
     }
 
     async fn append<I>(
@@ -334,18 +360,31 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
     async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
         let mut inner =
             lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Logs, ErrorVerb::Delete))?;
+        let previous = inner
+            .meta
+            .last_purged()
+            .map(|(index, term)| durable_log_id(index, term, inner.meta.last_purged_node));
+        if previous.is_some_and(|id| id.index > log_id.index) {
+            return Ok(());
+        }
+        // Persist the boundary before removing bytes so restart can finish a partial purge.
+        if previous != Some(log_id) {
+            let old = inner.meta.clone();
+            inner
+                .meta
+                .set_last_purged(log_id.index, log_id.leader_id.term);
+            let node = log_id.leader_id.node_id;
+            inner.meta.last_purged_node = (node != SINGLE_VOTER_NODE_ID).then_some(node);
+            if let Err(err) = persist_meta(&mut inner) {
+                inner.meta = old;
+                return Err(storage_io(err, ErrorSubject::Store, ErrorVerb::Write));
+            }
+        }
         inner
             .wal
             .purge_upto(Seq::new(log_id.index))
-            .map_err(|e| storage_io(e, ErrorSubject::Log(log_id), ErrorVerb::Delete))?;
-        let changed = inner.meta.last_purged() != Some((log_id.index, log_id.leader_id.term));
-        if !changed {
-            return Ok(());
-        }
-        inner
-            .meta
-            .set_last_purged(log_id.index, log_id.leader_id.term);
-        persist_meta(&mut inner).map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))
+            .map(|_| ())
+            .map_err(|e| storage_io(e, ErrorSubject::Log(log_id), ErrorVerb::Delete))
     }
 }
 
@@ -526,14 +565,10 @@ impl RaftStateMachine<ReliaRaftConfig> for ReliaStateMachine {
         let Some(record) = record else {
             return Ok(None);
         };
-        let last_log_id = Some(log_id_from_parts(
-            record.manifest.last_log_index,
-            record.manifest.last_log_term,
-        ));
         let state: StateData = postcard::from_bytes(&record.body)
             .map_err(|e| decode_err(e, ErrorSubject::Snapshot(None), ErrorVerb::Read))?;
         let meta = SnapshotMeta {
-            last_log_id,
+            last_log_id: state.last_applied,
             last_membership: state.last_membership,
             snapshot_id: format!("snap-{}", record.manifest.last_log_index),
         };
@@ -647,6 +682,41 @@ mod tests {
         let entries = reopened.try_get_log_entries(1..3).await.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].log_id, log_id_from_parts(2, 4));
+    }
+
+    #[tokio::test]
+    async fn restart_finishes_interrupted_purge_and_preserves_leader_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let purged = durable_log_id(4, 2, Some(3));
+        let tail = durable_log_id(5, 3, Some(2));
+        let mut wal = Wal::open(path.join("wal.log"), 0).unwrap();
+        for log_id in [purged, tail] {
+            wal.append(
+                entry_to_wal(Entry {
+                    log_id,
+                    payload: EntryPayload::Blank,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        drop(wal);
+        // Crash after persisting the purge boundary but before replacing wal.log.
+        let mut meta = PersistedMeta::default();
+        meta.set_last_purged(4, 2);
+        meta.last_purged_node = Some(3);
+        meta.set_committed(5, 3);
+        meta.committed_node = Some(2);
+        MetaStore::new(path.join("wal.meta")).store(&meta).unwrap();
+        let mut store = WalLogStore::open(path, 0).unwrap();
+        let state = store.get_log_state().await.unwrap();
+        assert_eq!(state.last_purged_log_id, Some(purged));
+        assert_eq!(state.last_log_id, Some(tail));
+        assert_eq!(store.read_committed().await.unwrap(), Some(tail));
+        let remaining = store.try_get_log_entries(..).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].log_id, tail);
     }
 
     #[tokio::test]

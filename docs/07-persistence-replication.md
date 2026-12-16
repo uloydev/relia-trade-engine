@@ -29,7 +29,7 @@ Implement two openraft traits over our store:
 | --- | --- |
 | `RaftLogStorage` | framed append-only WAL `[len][seq][term][type][payload][crc32c]`, fsync policy, truncate-on-conflict, range reads |
 | `RaftStateMachine` | apply committed commands via `relia-core`, snapshot export/import, event emission to audit journal |
-| `RaftNetwork` | tonic gRPC between voters (loopback/no-op for single voter) |
+| `RaftNetwork` | Bounded, length-prefixed postcard TCP RPCs between voters; single voter opens no peer connections |
 
 - Pin the openraft minor version; upgrades are explicit bits with a compatibility test.
 - The store crate (`relia-store`) is the only crate that touches disk.
@@ -69,6 +69,12 @@ batching, pinned threads) are in `23-performance-architecture.md` §6/§9.
 - Log compaction: entries ≤ snapshot index are truncated per openraft policy; audit journal
   retention is independent (compliance-driven).
 
+Bit 16 defaults: snapshot after 5,000 applied Raft entries or 300 seconds with new applied
+entries. Keep 100 covered entries by default. Override with `RELIA_SNAPSHOT_EVERY_ENTRIES`,
+`RELIA_SNAPSHOT_INTERVAL_SECONDS` (zero disables the time trigger), and
+`RELIA_COMPACTION_KEEP_ENTRIES`. Compaction persists the purge boundary before replacing the WAL;
+startup finishes interrupted cleanup and replays the committed tail after the snapshot.
+
 ## 6. Recovery
 
 | Scenario | Recovery |
@@ -89,6 +95,15 @@ batching, pinned threads) are in `23-performance-architecture.md` §6/§9.
 | Reports/BI | projections (eventually consistent, lag SLO < 1s) |
 
 ## 8. Topologies
+
+For three voters, use separate data directories, distinct `RELIA_NODE_ID` and `RELIA_RAFT_ADDR`
+values, and the same `RELIA_RAFT_PEERS` map (`id=address,id=address,...`) on all nodes. Set
+`RELIA_RAFT_INITIAL_MEMBERS` when starting a node outside the initial voter set. The lowest
+initial ID bootstraps a new cluster; membership changes use the leader's Raft control methods.
+The peer listener is plaintext and unauthenticated. Bind it only on an isolated, trusted peer
+network; public HTTP TLS does not protect this listener. Route trade writes to the leader and
+retry uncertain outcomes with the original idempotency key. HTTP sessions are local to a node;
+clients may need to sign in again after failover. Follower HTTP views are local, not ReadIndex reads.
 
 | Phase | Raft topology |
 | --- | --- |

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use relia_types::{
     AccountId, ChallengeId, DealId, ErrorCode, GroupId, Money, OrderId, Price, Qty, Seq, ShardId,
-    SymbolId, TenantId, Timestamp, TxnId,
+    SymbolId, TenantId, TicketId, Timestamp, TxnId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +12,7 @@ use crate::calendar::TradingCalendar;
 use crate::command::CommandResponse;
 
 /// Schema version of the serialized state.
-pub const CORE_SCHEMA_VERSION: u32 = 6;
+pub const CORE_SCHEMA_VERSION: u32 = 7;
 /// Account currency scale in the MVP (USD cents).
 pub const MONEY_SCALE: u8 = 2;
 /// Quotes older than this are stale and block new orders.
@@ -157,6 +157,44 @@ pub struct ConversionLeg {
     pub from_amount: Money,
     pub to_amount: Money,
     pub rate: Price,
+}
+
+/// Position accounting mode for an account or group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PositionMode {
+    /// Netting: one net position per (account, symbol).
+    #[default]
+    Netting,
+    /// Hedging: independent tickets per (account, symbol).
+    Hedging,
+}
+
+/// Scope for position-mode configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PositionModeScope {
+    Account(AccountId),
+    Group(GroupId),
+}
+
+/// Audited trading breaker state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakerState {
+    pub reason: String,
+    pub set_at_micros: Timestamp,
+}
+
+/// Independent hedging ticket with its own entry, valuation, and protection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HedgeTicket {
+    pub id: TicketId,
+    pub account_id: AccountId,
+    pub symbol_id: SymbolId,
+    pub position: Position,
+    pub opened_ts_micros: Timestamp,
+    pub sl: Option<Price>,
+    pub tp: Option<Price>,
 }
 
 /// One-minute OHLCV bar built deterministically from accepted quotes. Volume is tick count.
@@ -491,6 +529,22 @@ pub struct State {
     pub bars: BTreeMap<SymbolId, BTreeMap<Timestamp, Bar>>,
     /// Auditable FX conversion legs keyed by transaction id.
     pub fx_conversions: BTreeMap<[u8; 16], ConversionLeg>,
+    /// Global trading breaker.
+    pub trading_halted: Option<BreakerState>,
+    /// Per-symbol trading breakers (manual or exposure-limit).
+    pub symbol_breakers: BTreeMap<SymbolId, BreakerState>,
+    /// Per-symbol absolute net exposure limits in quantity minor units.
+    pub exposure_limits: BTreeMap<SymbolId, i64>,
+    /// Account-level position accounting mode overrides.
+    pub position_modes: BTreeMap<AccountId, PositionMode>,
+    /// Group-level position accounting mode defaults.
+    pub group_position_modes: BTreeMap<GroupId, PositionMode>,
+    /// Independent hedging tickets.
+    pub hedge_tickets: BTreeMap<TicketId, HedgeTicket>,
+    /// Account to ticket id index.
+    pub hedge_by_account: BTreeMap<AccountId, BTreeSet<TicketId>>,
+    /// Next hedging ticket id counter.
+    pub next_ticket_id: u64,
 }
 
 impl State {
@@ -525,10 +579,42 @@ impl State {
             market_states: BTreeMap::new(),
             bars: BTreeMap::new(),
             fx_conversions: BTreeMap::new(),
+            trading_halted: None,
+            symbol_breakers: BTreeMap::new(),
+            exposure_limits: BTreeMap::new(),
+            position_modes: BTreeMap::new(),
+            group_position_modes: BTreeMap::new(),
+            hedge_tickets: BTreeMap::new(),
+            hedge_by_account: BTreeMap::new(),
+            next_ticket_id: 1,
         }
     }
 
-    /// Rebuild the per-symbol open-position holder index from accounts.
+    /// Rebuild the account-to-hedge-ticket index from tickets.
+    pub fn rebuild_hedge_index(&mut self) {
+        self.hedge_by_account.clear();
+        for ticket in self.hedge_tickets.values() {
+            self.hedge_by_account
+                .entry(ticket.account_id)
+                .or_default()
+                .insert(ticket.id);
+        }
+    }
+
+    /// Effective position mode for an account (account override, then group default).
+    pub fn effective_position_mode(&self, account_id: AccountId) -> PositionMode {
+        if let Some(mode) = self.position_modes.get(&account_id) {
+            return *mode;
+        }
+        if let Some(group_id) = self.accounts.get(&account_id).map(|acc| acc.group_id) {
+            if let Some(mode) = self.group_position_modes.get(&group_id) {
+                return *mode;
+            }
+        }
+        PositionMode::Netting
+    }
+
+    /// Rebuild the per-symbol open-position holder index from accounts and tickets.
     pub fn rebuild_position_holders(&mut self) {
         self.position_holders.clear();
         for (account_id, account) in &self.accounts {
@@ -539,6 +625,14 @@ impl State {
                         .or_default()
                         .insert(*account_id);
                 }
+            }
+        }
+        for ticket in self.hedge_tickets.values() {
+            if !ticket.position.qty.is_zero() {
+                self.position_holders
+                    .entry(ticket.symbol_id)
+                    .or_default()
+                    .insert(ticket.account_id);
             }
         }
     }
@@ -583,25 +677,19 @@ impl State {
         true
     }
 
-    /// Refresh cached account aggregates from its positions.
+    /// Refresh cached account aggregates from its netting positions and hedging tickets.
     pub fn recompute_account(&mut self, account_id: AccountId) {
-        let (floating, used) = match self.accounts.get(&account_id) {
-            Some(acc) => (
-                acc.positions.values().map(|p| p.unrealized_pnl).try_fold(
-                    Money::zero(MONEY_SCALE).unwrap_or(acc.balance),
-                    |acc_pnl, pnl| acc_pnl.checked_add(pnl).ok(),
-                ),
-                acc.positions.values().map(|p| p.required_margin).try_fold(
-                    Money::zero(MONEY_SCALE).unwrap_or(acc.balance),
-                    |acc_m, m| acc_m.checked_add(m).ok(),
-                ),
-            ),
-            None => return,
-        };
-        let (Some(floating), Some(used)) = (floating, used) else {
+        let Some(acc) = self.accounts.get_mut(&account_id) else {
             return;
         };
-        if let Some(acc) = self.accounts.get_mut(&account_id) {
+        let hedging = self
+            .hedge_by_account
+            .get(&account_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.hedge_tickets.get(id))
+            .map(|ticket| &ticket.position);
+        if let Some((floating, used)) = position_totals(acc.positions.values().chain(hedging)) {
             acc.floating_pnl = floating;
             acc.used_margin = used;
             let equity = acc
@@ -615,6 +703,25 @@ impl State {
             acc.margin_level_bps = margin_level_bps(equity, used);
         }
     }
+}
+
+pub(crate) fn position_totals<'a>(
+    positions: impl Iterator<Item = &'a Position>,
+) -> Option<(Money, Money)> {
+    let (mut floating, mut used) = (0i128, 0i128);
+    for position in positions {
+        if position.unrealized_pnl.scale() != MONEY_SCALE
+            || position.required_margin.scale() != MONEY_SCALE
+        {
+            return None;
+        }
+        floating += i128::from(position.unrealized_pnl.minor());
+        used += i128::from(position.required_margin.minor());
+    }
+    Some((
+        Money::try_new(floating.try_into().ok()?, MONEY_SCALE).ok()?,
+        Money::try_new(used.try_into().ok()?, MONEY_SCALE).ok()?,
+    ))
 }
 
 /// Margin level in basis points, or `None` when used margin is zero.

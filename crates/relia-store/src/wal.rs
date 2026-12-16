@@ -5,6 +5,7 @@
 //!
 //! Frame: `[payload_len u32][seq u64][term u64][record_type u16][payload][crc32c u32]`.
 //! The frame CRC covers bytes from `seq` through the payload.
+//! Tag bit 15 means the payload starts with an eight-byte little-endian Raft leader id.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -15,9 +16,11 @@ use relia_types::Seq;
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
-use crate::meta::{atomic_write, pwrite_all};
+use crate::meta::{atomic_write, pwrite_all, sync_dir};
 
 const WAL_PREALLOC_BYTES: u64 = 1024 * 1024;
+const LEADER_ID_FLAG: u16 = 1 << 15;
+const LEADER_ID_LEN: usize = 8;
 
 /// WAL magic as documented in `docs/22-database-contracts.md`.
 pub const WAL_MAGIC: u32 = 0x5245_4C31;
@@ -65,6 +68,7 @@ impl RecordType {
 pub struct WalEntry {
     pub seq: Seq,
     pub term: u64,
+    pub leader_node_id: Option<u64>,
     pub record_type: RecordType,
     pub payload: Vec<u8>,
 }
@@ -75,9 +79,14 @@ impl WalEntry {
         Self {
             seq,
             term,
+            leader_node_id: None,
             record_type,
             payload,
         }
+    }
+
+    fn encoded_payload_len(&self) -> usize {
+        self.payload.len() + self.leader_node_id.map_or(0, |_| LEADER_ID_LEN)
     }
 }
 
@@ -136,6 +145,11 @@ impl Wal {
                 let header = encode_header(shard_u16);
                 file.write_all(&header)?;
                 file.sync_all()?;
+                sync_dir(
+                    path.parent()
+                        .filter(|dir| !dir.as_os_str().is_empty())
+                        .unwrap_or(Path::new(".")),
+                )?;
                 (file, Vec::new(), Vec::new(), WAL_HEADER_LEN as u64, false)
             }
             Some(bytes) => {
@@ -256,7 +270,7 @@ impl Wal {
 
         let total_bytes: usize = entries
             .iter()
-            .map(|entry| FRAME_HEADER_LEN + entry.payload.len() + FRAME_TRAILER_LEN)
+            .map(|entry| FRAME_HEADER_LEN + entry.encoded_payload_len() + FRAME_TRAILER_LEN)
             .sum();
         let mut encoded = std::mem::take(&mut self.encode_buf);
         encoded.clear();
@@ -474,7 +488,7 @@ pub fn decode_wal_bytes(bytes: &[u8], shard_id: u32) -> Result<DecodedWal, Store
                 .map_err(|_| StoreError::CorruptLog("term slice".into()))?,
         );
         let tag = u16::from_le_bytes([bytes[cursor + 20], bytes[cursor + 21]]);
-        let record_type = RecordType::from_u16(tag)
+        let record_type = RecordType::from_u16(tag & !LEADER_ID_FLAG)
             .ok_or_else(|| StoreError::CorruptLog(format!("unknown record type {tag}")))?;
         if let Some(prev) = last_seq {
             if seq != prev.saturating_add(1) {
@@ -484,8 +498,25 @@ pub fn decode_wal_bytes(bytes: &[u8], shard_id: u32) -> Result<DecodedWal, Store
             }
         }
         last_seq = Some(seq);
-        let payload = bytes[cursor + FRAME_HEADER_LEN..crc_end].to_vec();
-        entries.push(WalEntry::new(Seq::new(seq), term, record_type, payload));
+        let mut body = &bytes[cursor + FRAME_HEADER_LEN..crc_end];
+        let leader_node_id = if tag & LEADER_ID_FLAG != 0 {
+            let (id, payload) = body.split_at_checked(LEADER_ID_LEN).ok_or_else(|| {
+                StoreError::CorruptLog(format!("missing leader id at offset {cursor}"))
+            })?;
+            body = payload;
+            Some(u64::from_le_bytes(id.try_into().map_err(|_| {
+                StoreError::CorruptLog("invalid leader id length".into())
+            })?))
+        } else {
+            None
+        };
+        entries.push(WalEntry {
+            seq: Seq::new(seq),
+            term,
+            leader_node_id,
+            record_type,
+            payload: body.to_vec(),
+        });
         offsets.push(cursor as u64);
         cursor = frame_end;
     }
@@ -535,15 +566,15 @@ fn validate_header(header: &[u8], requested_shard: u32) -> Result<(), StoreError
 }
 
 fn encode_frame(entry: &WalEntry) -> Result<Vec<u8>, StoreError> {
-    let total = FRAME_HEADER_LEN + entry.payload.len() + FRAME_TRAILER_LEN;
+    let total = FRAME_HEADER_LEN + entry.encoded_payload_len() + FRAME_TRAILER_LEN;
     let mut frame = Vec::with_capacity(total);
     encode_frame_into(entry, &mut frame)?;
     Ok(frame)
 }
 
 fn encode_frame_into(entry: &WalEntry, frame: &mut Vec<u8>) -> Result<(), StoreError> {
-    let payload_len =
-        u32::try_from(entry.payload.len()).map_err(|_| StoreError::FrameTooLarge(u32::MAX))?;
+    let payload_len = u32::try_from(entry.encoded_payload_len())
+        .map_err(|_| StoreError::FrameTooLarge(u32::MAX))?;
     if payload_len > MAX_FRAME_PAYLOAD {
         return Err(StoreError::FrameTooLarge(payload_len));
     }
@@ -551,7 +582,11 @@ fn encode_frame_into(entry: &WalEntry, frame: &mut Vec<u8>) -> Result<(), StoreE
     frame.extend_from_slice(&payload_len.to_le_bytes());
     frame.extend_from_slice(&entry.seq.get().to_le_bytes());
     frame.extend_from_slice(&entry.term.to_le_bytes());
-    frame.extend_from_slice(&entry.record_type.as_u16().to_le_bytes());
+    let tag = entry.record_type.as_u16() | entry.leader_node_id.map_or(0, |_| LEADER_ID_FLAG);
+    frame.extend_from_slice(&tag.to_le_bytes());
+    if let Some(node_id) = entry.leader_node_id {
+        frame.extend_from_slice(&node_id.to_le_bytes());
+    }
     frame.extend_from_slice(&entry.payload);
     let crc = crc32c::crc32c(&frame[start + 4..]);
     frame.extend_from_slice(&crc.to_le_bytes());
