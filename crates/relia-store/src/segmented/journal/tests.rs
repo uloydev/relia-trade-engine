@@ -181,54 +181,50 @@ fn failed_idle_allocator_notifies_owner_without_overwriting_existing_epoch() {
 }
 
 #[test]
-fn reclaim_requires_no_pin_and_checkpoint_reopens_base_state() {
+fn reclaim_with_live_pin_keeps_pinned_replay_and_bounds_named_epochs() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let mut journal = Journal::create(dir, 3).unwrap();
     journal.append(b"before").unwrap();
     let pin = journal.pin().unwrap();
-    assert!(!journal.reclaim(b"base-state").unwrap());
-    assert!(!dir.join(CHECKPOINT).exists());
-    assert!(dir.join(epoch_name(1)).exists());
-    drop(pin);
-
-    assert!(journal.reclaim(b"base-state").unwrap());
+    assert!(journal.reclaim(b"base-1").unwrap());
     assert!(dir.join(CHECKPOINT).exists());
     assert!(!dir.join(epoch_name(1)).exists());
     assert!(dir.join(GENESIS).exists());
-    let base = journal.base_epoch;
-    assert_eq!(journal.pos.epoch, base);
-    journal.append(b"after").unwrap();
-    let pinned = journal.pin().unwrap();
+    assert_eq!(journal.base_epoch, 2);
+    assert_eq!(journal.pos.epoch, 2);
+    journal.append(b"after-1").unwrap();
+    let second = journal.pin().unwrap();
+    for i in 2..20u64 {
+        journal.append(format!("after-{i}").as_bytes()).unwrap();
+        assert!(journal.reclaim(format!("base-{i}").as_bytes()).unwrap());
+        let named = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| parse_epoch(&e.file_name().into_string().unwrap()).is_some())
+            .count();
+        assert!(named <= 2, "named epochs grew to {named}");
+    }
+    assert!(!journal.reclaim(b"final").unwrap());
     journal.finish().unwrap();
     drop(journal);
 
-    let mut base_seen = false;
-    let mut records = Vec::new();
-    let reopened = Journal::recover(dir, 3, |event| match event {
-        Event::Base(bytes) => {
-            assert_eq!(bytes, b"base-state");
-            assert!(!base_seen);
-            base_seen = true;
-            Ok(())
+    let mut before = Vec::new();
+    pin.replay(|event| {
+        if let Event::Record(bytes) = event {
+            before.push(bytes.to_vec());
         }
-        Event::Record(bytes) => {
-            records.push(bytes.to_vec());
-            Ok(())
-        }
+        Ok(())
     })
     .unwrap();
-    assert!(base_seen);
-    assert_eq!(records, vec![b"after".to_vec()]);
-    drop(reopened);
+    assert_eq!(before, vec![b"before".to_vec()]);
 
-    let mut base_seen = false;
+    let mut base = None;
     let mut records = Vec::new();
-    pinned
+    second
         .replay(|event| match event {
             Event::Base(bytes) => {
-                assert_eq!(bytes, b"base-state");
-                base_seen = true;
+                base = Some(bytes.to_vec());
                 Ok(())
             }
             Event::Record(bytes) => {
@@ -237,8 +233,26 @@ fn reclaim_requires_no_pin_and_checkpoint_reopens_base_state() {
             }
         })
         .unwrap();
-    assert!(base_seen);
-    assert_eq!(records, vec![b"after".to_vec()]);
+    assert_eq!(base.as_deref(), Some(&b"base-1"[..]));
+    assert_eq!(records, vec![b"after-1".to_vec()]);
+
+    let mut base = None;
+    let mut records = Vec::new();
+    let mut reopened = Journal::recover(dir, 3, |event| match event {
+        Event::Base(bytes) => {
+            base = Some(bytes.to_vec());
+            Ok(())
+        }
+        Event::Record(bytes) => {
+            records.push(bytes.to_vec());
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(base.as_deref(), Some(&b"base-19"[..]));
+    assert!(records.is_empty());
+    reopened.finish().unwrap();
+    drop(reopened);
 }
 
 #[test]
@@ -301,9 +315,19 @@ fn injected_reclaim_fault_windows_recover_only_published_state() {
         let mut journal = Journal::create(dir, 6).unwrap();
         journal.append(b"before").unwrap();
         journal.sync().unwrap();
+        let pin = journal.pin().unwrap();
         journal.fault = Some(fault);
         assert!(journal.reclaim(b"base-state").is_err(), "{fault:?}");
         drop(journal);
+        let mut pinned_records = Vec::new();
+        pin.replay(|event| {
+            if let Event::Record(bytes) = event {
+                pinned_records.push(bytes.to_vec());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(pinned_records, vec![b"before".to_vec()], "{fault:?}");
 
         let mut base = None;
         let mut records = Vec::new();

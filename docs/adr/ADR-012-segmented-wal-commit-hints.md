@@ -54,8 +54,10 @@ checking that identity, obtain a newer fence or stay closed.
 Purge removes logical entries only after its record and changed hint sync. Reclamation first seals
 the active epoch into a fresh base and atomically publishes a digest-checked checkpoint containing
 the current vote, hints, purge boundary, installed snapshot stamp and retained entries. Only then
-does it unlink unpinned epochs below the base. Recovery resolves an interrupted snapshot install
-from the published snapshot bytes and full `LogId` before replaying the new base epoch.
+does it unlink epochs below the base. Each live pin retains the exact checkpoint bytes selected
+for its replay and open handles to its contiguous epoch range, so unlinking old names does not
+change pinned replay and named segments stay bounded. Recovery resolves an interrupted snapshot
+install from the published snapshot bytes and full `LogId` before replaying the new base epoch.
 
 ## Consequences and acceptance
 - Keep segmented strict as the control for format and writer changes. Reject reusing legacy

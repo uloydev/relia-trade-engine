@@ -541,7 +541,7 @@ apply before serving, as specified in [the restart procedure](07-persistence-rep
 `WalLogStore::pin_snapshot_tail` must pin immutable ranges only through an already committed,
 applied cut; force a hint sync for that cut if needed. `CoreStateMachine` reconstruction must
 stream those ranges without observers. Durably publish the covering snapshot and purge boundary
-before unlinking any redundant, unpinned generation. Retain or checkpoint the last vote, membership
+before unlinking any redundant generation below the new base. Retain or checkpoint the last vote, membership
 and log identity, commit hint and purge boundary before deleting their last records.
 
 **Follower snapshot install (fixture identity v3).** The writer flushes any pending hint, then
@@ -569,11 +569,13 @@ removed on writable recovery, never treated as published. A stale epoch below th
 redundant and ignored by stopped inspection, then removed on writable recovery. Missing,
 tampered, misaddressed or over-budget checkpoint data fails closed.
 
-Reclamation is skipped while any immutable snapshot pin exists, so no pinned generation is
-unlinked. The checkpoint file is capped at 256 MiB of state; a larger state leaves the log
-unreclaimed rather than failing the purge. Recovery with a checkpoint initializes logical state
-from it before replaying records from the base epoch; the genesis file remains for fixture
-identity and clean-marker binding.
+An immutable snapshot pin owns the checkpoint bytes selected at pin time plus open handles to
+its contiguous epoch range. Reclamation may unlink epochs below a new base while pins exist:
+unlinked open handles still serve validated pinned replay, old checkpoint bytes stay owned by the
+pin, and named epoch files remain bounded. The checkpoint file is capped at 256 MiB of state; a
+larger state leaves the log unreclaimed rather than failing the purge. Recovery with a checkpoint
+initializes logical state from it before replaying records from the base epoch; the genesis file
+remains for fixture identity and clean-marker binding.
 
 **Refusal to recover.** Validate shard/version, epoch chain, frame length and CRC, complete
 records, control ordering, full log identities, zero padding and snapshot coverage. A zero

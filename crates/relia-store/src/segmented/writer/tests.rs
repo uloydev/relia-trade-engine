@@ -428,6 +428,36 @@ async fn purge_checkpoints_and_reclaims_old_epochs() {
 }
 
 #[tokio::test]
+async fn purge_reclaims_past_a_pinned_snapshot_and_pin_replay_stays_validated() {
+    let (dir, w) = fixture(CommitMode::Piggyback);
+    append_records(&w, vec![record(0), record(1), record(2)]).await;
+    w.hint(Some(id(2))).await.unwrap();
+    let pin = w.pin_snapshot(id(2)).await.unwrap();
+    w.purge(id(1), id(2)).await.unwrap();
+    assert!(dir.path().join("checkpoint").exists());
+    assert!(!dir.path().join("epoch-0000000000000001").exists());
+    let mut pinned = LogicalState::default();
+    pin.replay(|event| replay_event(&mut pinned, event))
+        .unwrap();
+    assert_eq!(
+        pinned
+            .read_entries(..)
+            .iter()
+            .map(|e| e.log_id)
+            .collect::<Vec<_>>(),
+        vec![id(0), id(1), id(2)]
+    );
+    assert_eq!(pinned.persisted_hint(), Some(id(2)));
+    w.shutdown().await.unwrap();
+    let mut st = LogicalState::default();
+    Journal::inspect(dir.path(), 7, |event| replay_event(&mut st, event)).unwrap();
+    assert_eq!(st.persisted_hint(), Some(id(2)));
+    assert_eq!(st.log_state().last_purged_log_id, Some(id(1)));
+    assert_eq!(st.entries.len(), 1);
+    assert_eq!(st.entries.front().unwrap().log_id, id(2));
+}
+
+#[tokio::test]
 async fn piggyback_hint_timeout_persists_without_a_later_append() {
     let (dir, w) = fixture(CommitMode::Piggyback);
     append_records(&w, vec![record(0)]).await;

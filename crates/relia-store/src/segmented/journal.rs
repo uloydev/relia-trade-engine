@@ -396,7 +396,9 @@ impl Journal {
     }
 
     /// Capture only immutable bytes, including the active segment's witnesses and
-    /// the checkpoint base. No pin claims any entry is committed.
+    /// the checkpoint base. No pin claims any entry is committed. The selected
+    /// checkpoint bytes and open segment handles remain valid if reclaim later
+    /// unlinks those epochs.
     pub(super) fn pin(&mut self) -> Result<JournalPin> {
         self.guarded(|s| {
             // Only the writer creates pins. Readers can drop pins concurrently.
@@ -457,15 +459,14 @@ impl Journal {
         Ok(())
     }
 
-    /// Seal active, publish a new checkpoint base, then unlink old epochs only if no pin exists.
+    /// Seal active, publish a new checkpoint base, then unlink old epochs. Pins own
+    /// immutable checkpoint bytes and open handles to their selected epoch range, so
+    /// unlink cannot change a pinned replay and named epochs stay bounded.
     pub(super) fn reclaim(&mut self, state: &[u8]) -> Result<bool> {
         if state.len() > MAX_CHECKPOINT_STATE {
             return Ok(false);
         }
         self.guarded(|s| {
-            if Arc::strong_count(&s.pins) > 1 {
-                return Ok(false);
-            }
             if s.pos.epoch == s.base_epoch && s.pos.data == META {
                 return Ok(false);
             }
@@ -527,6 +528,11 @@ pub(crate) struct JournalPin {
 
 impl JournalPin {
     pub(crate) fn replay(&self, mut visit: impl FnMut(Event<'_>) -> Result<()>) -> Result<()> {
+        if self.end.epoch < self.start_epoch
+            || self.files.len() as u64 != self.end.epoch - self.start_epoch + 1
+        {
+            return Err(corrupt("pinned journal range mismatch"));
+        }
         if let Some(state) = &self.base_state {
             visit(Event::Base(state))?;
         }
