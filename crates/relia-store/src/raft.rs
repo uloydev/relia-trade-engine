@@ -6,6 +6,7 @@ use std::fmt::Debug;
 use std::io::Cursor;
 use std::ops::RangeBounds;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -112,19 +113,25 @@ pub(crate) fn wal_to_entry(entry: WalEntry) -> Result<Entry<ReliaRaftConfig>, St
     Ok(Entry { log_id, payload })
 }
 
+#[derive(Debug, Default)]
+struct StorageCounters {
+    meta_writes: AtomicU64,
+    save_committed_calls: AtomicU64,
+    entries: AtomicU64,
+}
+
 #[derive(Debug)]
 struct LogInner {
     wal: Wal,
     meta_store: MetaStore,
     meta: PersistedMeta,
-    meta_writes: u64,
-    save_committed_calls: u64,
+    counters: Arc<StorageCounters>,
 }
 
 fn persist_meta(inner: &mut LogInner, committed: Option<LogId<u64>>) -> Result<(), StoreError> {
     let meta = inner.meta.clone();
     inner.meta_store.store_with_context(&meta, committed)?;
-    inner.meta_writes = inner.meta_writes.saturating_add(1);
+    inner.counters.meta_writes.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -132,6 +139,7 @@ fn persist_meta(inner: &mut LogInner, committed: Option<LogId<u64>>) -> Result<(
 #[derive(Debug, Clone)]
 pub struct WalLogStore {
     inner: Arc<Mutex<LogInner>>,
+    counters: Arc<StorageCounters>,
     shard_id: u32,
     snapshot_fence: Option<tokio::sync::watch::Receiver<DurableSnapshot>>,
 }
@@ -176,14 +184,18 @@ impl WalLogStore {
         if let Some((index, _)) = meta.last_purged() {
             wal.purge_upto(Seq::new(index))?;
         }
+        let counters = Arc::new(StorageCounters {
+            entries: AtomicU64::new(wal.len() as u64),
+            ..StorageCounters::default()
+        });
         Ok(Self {
             inner: Arc::new(Mutex::new(LogInner {
                 wal,
                 meta_store,
                 meta,
-                meta_writes: 0,
-                save_committed_calls: 0,
+                counters: counters.clone(),
             })),
+            counters,
             shard_id,
             snapshot_fence,
         })
@@ -226,7 +238,7 @@ impl WalLogStore {
 
     /// Current number of durable entries.
     pub fn entry_count(&self) -> Result<usize, StoreError> {
-        Ok(lock(&self.inner)?.wal.len())
+        Ok(self.counters.entries.load(Ordering::Relaxed) as usize)
     }
 
     /// Whether the WAL uses the pre-openraft direct-loop layout.
@@ -253,22 +265,21 @@ impl WalLogStore {
 
     /// Number of durable metadata file writes performed by this process.
     pub fn meta_write_count(&self) -> Result<u64, StoreError> {
-        Ok(lock(&self.inner)?.meta_writes)
+        Ok(self.counters.meta_writes.load(Ordering::Relaxed))
     }
 
     /// Snapshot of storage counters without taking three separate locks during a metrics scrape.
     pub fn metric_counts(&self) -> Result<(u64, u64, usize), StoreError> {
-        let inner = lock(&self.inner)?;
         Ok((
-            inner.meta_writes,
-            inner.save_committed_calls,
-            inner.wal.len(),
+            self.counters.meta_writes.load(Ordering::Relaxed),
+            self.counters.save_committed_calls.load(Ordering::Relaxed),
+            self.counters.entries.load(Ordering::Relaxed) as usize,
         ))
     }
 
     /// Number of `save_committed` calls received from openraft.
     pub fn save_committed_call_count(&self) -> Result<u64, StoreError> {
-        Ok(lock(&self.inner)?.save_committed_calls)
+        Ok(self.counters.save_committed_calls.load(Ordering::Relaxed))
     }
 }
 
@@ -366,7 +377,10 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
         let mut inner =
             lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))?;
         wait.finish(Stage::StorageLockWait, committed, 1);
-        inner.save_committed_calls = inner.save_committed_calls.saturating_add(1);
+        inner
+            .counters
+            .save_committed_calls
+            .fetch_add(1, Ordering::Relaxed);
         let old = inner
             .meta
             .committed()
@@ -430,7 +444,14 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
                 wal_entries.last().map(wal_log_id),
                 wal_entries.len(),
             );
-            inner.wal.append_batch(&wal_entries)
+            let result = inner.wal.append_batch(&wal_entries);
+            if result.is_ok() {
+                inner
+                    .counters
+                    .entries
+                    .store(inner.wal.len() as u64, Ordering::Relaxed);
+            }
+            result
         };
         match result {
             Ok(()) => {
@@ -447,9 +468,14 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
     async fn truncate(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
         let mut inner =
             lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Logs, ErrorVerb::Delete))?;
-        inner
-            .wal
-            .truncate_from(Seq::new(log_id.index))
+        let result = inner.wal.truncate_from(Seq::new(log_id.index));
+        if result.is_ok() {
+            inner
+                .counters
+                .entries
+                .store(inner.wal.len() as u64, Ordering::Relaxed);
+        }
+        result
             .map(|_| ())
             .map_err(|e| storage_io(e, ErrorSubject::Log(log_id), ErrorVerb::Delete))
     }
@@ -483,9 +509,14 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
                 return Err(storage_io(err, ErrorSubject::Store, ErrorVerb::Write));
             }
         }
-        inner
-            .wal
-            .purge_upto(Seq::new(log_id.index))
+        let result = inner.wal.purge_upto(Seq::new(log_id.index));
+        if result.is_ok() {
+            inner
+                .counters
+                .entries
+                .store(inner.wal.len() as u64, Ordering::Relaxed);
+        }
+        result
             .map(|_| ())
             .map_err(|e| storage_io(e, ErrorSubject::Log(log_id), ErrorVerb::Delete))
     }

@@ -653,8 +653,25 @@ The stopped-copy oracle passed the second run with `safe_to_ramp=true` and state
 `08e9bc76be2a7157d29370768616c5f3fc61da0e01941b43da7b15dab9fb7fad`.
 Artifacts: `/tmp/kilo/relia-s5-metrics-FM7VE6/s5-full/` and
 `/tmp/kilo/relia-s5-metrics2-NExgoe/s5-full/`.
-S5 has zero rejects/drops and p99 is below 10 ms locally; dedicated three-host acceptance is still
-required.
+
+**Connection warmup follow-up.** `real-local` now opens 512 gated login connections before
+`t0` (no orders), matching the synthetic client's connection warmup. The clean warmed S5 run
+had zero connections established after `t0`, p50 2.838 ms, p99 6.061 ms, p99.9 17.752 ms,
+max 27.527 ms, with all 200,000 fills valid and no errors/drops/rejects. A diagnostic warmed
+run measured p99 5.819 ms, p99.9 11.837 ms, max 21.148 ms; the remaining outliers are late
+(~18-19 s) bursts, not startup. Artifacts: `/tmp/kilo/relia-s5-warm-NmjigS/s5-full/` and
+`/tmp/kilo/relia-s5-warmdiag-rQNVrQ/s5-full/`.
+
+**Tail-batching follow-up.** Batching audit reconciliation to one append/HEAD fsync per sync,
+removing the WAL mutex from metric counters and streaming the snapshot state hash produced a
+clean warmed S5 run at node SHA-256 `c7d6dec2f49ca7b7ce4e49ab874bb48158ea6ea188e64d5b287e9f52708644d1`:
+200,000 valid fills, zero errors/drops/rejects, p50 3.166 ms, p99 6.338 ms, p99.9 9.577 ms,
+max 13.766 ms, longest reply gap 9.147 ms. Remaining >10 ms bursts were small late windows
+(1.7 s, 10.2-10.3 s, 17.2 s), not connection startup. Artifacts:
+`/tmp/kilo/relia-s5-opt-Je3SPj/s5-full/`.
+
+S5 has zero rejects/drops and p99 is below 10 ms locally; dedicated three-host acceptance is
+still required.
 
 **D1-D5: PASS locally at 100 fresh orders/s, not at production capacity.** Three private Docker
 network namespaces on one NVMe, separate management and shaped peer bridges; 0.5 ms configured

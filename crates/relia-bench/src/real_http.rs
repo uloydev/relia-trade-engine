@@ -10,6 +10,7 @@ use tokio::sync::RwLock;
 
 pub(crate) const MAX_ATTEMPTS: usize = 8;
 pub(crate) const SLOT_BUDGET: Duration = Duration::from_secs(4);
+const WARM_CONNECTIONS: usize = 512;
 
 pub(crate) fn voter(base: &str) -> Check<SocketAddr> {
     let addr = loopback(base)?;
@@ -112,7 +113,28 @@ impl Voters {
         let symbols = voters.setup_read("/v1/symbols").await?;
         let quotes = voters.setup_read("/v1/quotes").await?;
         let setup = Setup::new(voters.account_id, &symbols, &quotes)?;
+        voters.warm_connections().await?;
         Ok((voters, setup))
+    }
+
+    async fn warm_connections(&self) -> Check<()> {
+        let login_uri = endpoint(self.nodes[0].addr, "/v1/auth/login")?;
+        let gate = Arc::new(tokio::sync::Barrier::new(WARM_CONNECTIONS));
+        let mut tasks = JoinSet::new();
+        for _ in 0..WARM_CONNECTIONS {
+            let gate = gate.clone();
+            let mut body = WireBody::new(self.credentials.clone());
+            body.gate = Some(Box::pin(async move {
+                gate.wait().await;
+            }));
+            let req = request(Method::POST, login_uri.clone(), body)?;
+            let pool = self.pool.clone();
+            tasks.spawn(async move { send(&pool, req).await.checked().map(|_| ()) });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.map_err(|_| "warm_task_failed")??;
+        }
+        Ok(())
     }
 
     async fn setup_read(&self, path: &str) -> Check<Value> {

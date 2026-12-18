@@ -1323,26 +1323,39 @@ impl NodeService {
             let target =
                 machine.with_state(|state| state.deals.last_key_value().map(|(id, _)| *id))?;
             if let Some(target) = target {
+                const FETCH_CHUNK: usize = 512;
+                const APPEND_BATCH: usize = 16_384;
                 while last < target {
-                    let pending = machine.with_state(|state| {
-                        state
-                            .deals
-                            .range((
-                                std::ops::Bound::Excluded(last),
-                                std::ops::Bound::Included(target),
-                            ))
-                            .take(512)
-                            .map(|(_, deal)| deal.clone())
-                            .collect::<Vec<_>>()
-                    })?;
-                    let end = pending
-                        .last()
-                        .ok_or_else(|| {
-                            NodeError::Compliance("committed deal range disappeared".into())
-                        })?
-                        .id;
+                    let mut pending = Vec::new();
+                    let mut next = last;
+                    while pending.len() < APPEND_BATCH && next < target {
+                        let take = FETCH_CHUNK.min(APPEND_BATCH - pending.len());
+                        let chunk = machine.with_state(|state| {
+                            state
+                                .deals
+                                .range((
+                                    std::ops::Bound::Excluded(next),
+                                    std::ops::Bound::Included(target),
+                                ))
+                                .take(take)
+                                .map(|(_, deal)| deal.clone())
+                                .collect::<Vec<_>>()
+                        })?;
+                        let Some(end) = chunk.last().map(|deal| deal.id) else {
+                            return Err(NodeError::Compliance(
+                                "committed deal range disappeared".into(),
+                            ));
+                        };
+                        next = end;
+                        pending.extend(chunk);
+                    }
+                    if pending.is_empty() {
+                        return Err(NodeError::Compliance(
+                            "committed deal range disappeared".into(),
+                        ));
+                    }
                     store.append_committed_deals(&pending)?;
-                    last = end;
+                    last = next;
                 }
             }
             store.append_committed_deals(std::iter::empty())?;

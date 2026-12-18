@@ -158,9 +158,20 @@ pub trait ApplyObserver: Send + Sync + 'static {
 
 /// BLAKE3 hash of canonical postcard state bytes.
 pub fn state_hash(state: &State) -> Result<String, StoreError> {
-    let bytes = postcard::to_allocvec(state)
+    struct HashWriter(blake3::Hasher);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(blake3::Hasher::new());
+    postcard::to_io(state, &mut writer)
         .map_err(|e| StoreError::Serialization(format!("state encode: {e}")))?;
-    Ok(format!("blake3:{}", blake3::hash(&bytes).to_hex()))
+    Ok(format!("blake3:{}", writer.0.finalize().to_hex()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
