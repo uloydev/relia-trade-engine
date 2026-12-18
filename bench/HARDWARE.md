@@ -639,8 +639,22 @@ Artifacts in `/tmp/kilo/relia-s5-rerun-hsQFl9/s5-full/` (clean) and
 `/tmp/kilo/relia-s5-rerun-NdiLH5/s5-full/` (22-drop noise attempt). The stopped-copy oracle
 verified 200,000 acknowledged = committed = audited deals, zero unacked/dropped/duplicate rows,
 `safe_to_ramp=true`, committed `T1-N1-10380`, state SHA-256
-`0e0f05fb00dc12e47ec351d08f7035ccd31f1de76d04722bb9377370cd78889d`. S5 has zero rejects/drops;
-p99 remains above the 10 ms Phase D target, and three-host acceptance is still required.
+`0e0f05fb00dc12e47ec351d08f7035ccd31f1de76d04722bb9377370cd78889d`.
+
+**10 ms target follow-up: local PASS.** Sampled ack diagnostics with `relia_ack=info` showed
+`metrics_scrape` up to 16.8 ms holding the core state lock while scanning all orders, plus
+compliance lock waits during audit writes. Moving order/position gauges to incremental
+`ApplyObserver` updates and removing those locks from `/metrics` produced two clean S5 runs on
+release node SHA-256 `81961df07628fc8c43ec92e0632b7e108d15a2ddd9889c829cc2ef6310a3ca76`:
+both had 200,000 planned/issued/returned/validated fills, `errors=0`, `drops=0`, zero rejections.
+Submit-to-full-body p99 was 8.232 ms and 7.928 ms (p99.9 21.439/19.922 ms, max 45.461/42.431 ms);
+scheduled-to-full-body p99 was 8.460/8.031 ms; longest between full replies 27.714/26.909 ms.
+The stopped-copy oracle passed the second run with `safe_to_ramp=true` and state SHA-256
+`08e9bc76be2a7157d29370768616c5f3fc61da0e01941b43da7b15dab9fb7fad`.
+Artifacts: `/tmp/kilo/relia-s5-metrics-FM7VE6/s5-full/` and
+`/tmp/kilo/relia-s5-metrics2-NExgoe/s5-full/`.
+S5 has zero rejects/drops and p99 is below 10 ms locally; dedicated three-host acceptance is still
+required.
 
 **D1-D5: PASS locally at 100 fresh orders/s, not at production capacity.** Three private Docker
 network namespaces on one NVMe, separate management and shaped peer bridges; 0.5 ms configured

@@ -256,6 +256,16 @@ impl WalLogStore {
         Ok(lock(&self.inner)?.meta_writes)
     }
 
+    /// Snapshot of storage counters without taking three separate locks during a metrics scrape.
+    pub fn metric_counts(&self) -> Result<(u64, u64, usize), StoreError> {
+        let inner = lock(&self.inner)?;
+        Ok((
+            inner.meta_writes,
+            inner.save_committed_calls,
+            inner.wal.len(),
+        ))
+    }
+
     /// Number of `save_committed` calls received from openraft.
     pub fn save_committed_call_count(&self) -> Result<u64, StoreError> {
         Ok(lock(&self.inner)?.save_committed_calls)

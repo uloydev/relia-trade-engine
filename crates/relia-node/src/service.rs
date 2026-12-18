@@ -51,7 +51,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::compliance::{AuditAction, ComplianceStore};
 use crate::error::NodeError;
 use crate::export::{ProjectionExporter, SqlSink};
-use crate::metrics::{refresh_gauges, NodeMetrics};
+use crate::metrics::NodeMetrics;
 use crate::network::{serve_raft_rpc, TcpRaftNetworkFactory};
 use crate::seed::{
     demo_initial_deposit, demo_shard, demo_symbols, hex_string, quote_bases, synthetic_quote,
@@ -936,7 +936,7 @@ impl NodeService {
         metrics
             .last_seq
             .store(snapshot.last_seq.get(), Ordering::Relaxed);
-        refresh_gauges(&metrics, &snapshot);
+        metrics.init_gauges(&snapshot);
         let quote_bases = quote_bases()
             .into_iter()
             .map(|b| (b.symbol_id, b))
@@ -1314,6 +1314,7 @@ impl NodeService {
         let store = self.compliance.clone();
         let drain = self.audit_drain.clone();
         let machine = self.state_machine.clone();
+        let metrics = self.metrics.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = drain
                 .lock()
@@ -1344,7 +1345,10 @@ impl NodeService {
                     last = end;
                 }
             }
-            store.append_committed_deals(std::iter::empty())
+            store.append_committed_deals(std::iter::empty())?;
+            let count = store.record_count()?;
+            metrics.audit_entries.store(count, Ordering::Relaxed);
+            Ok(())
         })
         .await
         .map_err(|err| NodeError::Compliance(format!("audit task: {err}")))?
@@ -2847,20 +2851,11 @@ impl Backend for NodeService {
 
     async fn metrics(&self) -> String {
         let _scope = Timer::scope(Stage::MetricsScrape, None, 1);
-        self.with_state(|state| {
-            refresh_gauges(&self.metrics, state);
-            Ok(())
-        })
-        .ok();
-        if let Ok(writes) = self.log_store.meta_write_count() {
+        if let Ok((writes, calls, entries)) = self.log_store.metric_counts() {
             self.metrics.meta_writes.store(writes, Ordering::Relaxed);
-        }
-        if let Ok(calls) = self.log_store.save_committed_call_count() {
             self.metrics
                 .save_committed_calls
                 .store(calls, Ordering::Relaxed);
-        }
-        if let Ok(entries) = self.log_store.entry_count() {
             self.metrics
                 .wal_entries
                 .store(entries as u64, Ordering::Relaxed);
@@ -2904,13 +2899,7 @@ impl Backend for NodeService {
                 .map_or(0, |id| id.index),
             Ordering::Relaxed,
         );
-        if let Ok(count) = self.compliance.record_count() {
-            self.metrics.audit_entries.store(count, Ordering::Relaxed);
-        }
-        let state_seq = self
-            .state_machine
-            .with_state(|state| state.last_seq.get())
-            .unwrap_or(0);
+        let state_seq = self.metrics.last_seq.load(Ordering::Relaxed);
         self.metrics.export_lag_seq.store(
             state_seq.saturating_sub(self.export_checkpoint_seq.load(Ordering::Relaxed)),
             Ordering::Relaxed,

@@ -22,20 +22,20 @@ impl NodeLogStore {
             Self::Segmented(store) => store.entry_count(),
         }
     }
-
-    pub(super) fn save_committed_call_count(&self) -> Result<u64, StoreError> {
-        match self {
-            Self::Legacy(store) => store.save_committed_call_count(),
-            #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
-            Self::Segmented(_) => Ok(0),
-        }
-    }
-
+    #[cfg(test)]
     pub(super) fn meta_write_count(&self) -> Result<u64, StoreError> {
         match self {
             Self::Legacy(store) => store.meta_write_count(),
             #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
             Self::Segmented(_) => Ok(0),
+        }
+    }
+
+    pub(super) fn metric_counts(&self) -> Result<(u64, u64, usize), StoreError> {
+        match self {
+            Self::Legacy(store) => store.metric_counts(),
+            #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+            Self::Segmented(store) => Ok((0, 0, store.entry_count()?)),
         }
     }
 

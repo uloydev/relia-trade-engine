@@ -5,8 +5,35 @@ use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use relia_core::{CommandResponse, EventEnvelope, EventPayload, OrderState, State};
+use relia_core::{CommandResponse, EventEnvelope, EventPayload, Order, OrderState, State};
 use relia_store::ApplyObserver;
+use relia_types::OrderId;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrderClass {
+    Open,
+    Pending,
+    Protective,
+}
+
+#[derive(Debug, Default)]
+struct GaugeState {
+    classes: BTreeMap<OrderId, OrderClass>,
+    positions_open: u64,
+    orders_open: u64,
+    pending_orders: u64,
+    protective_orders: u64,
+    symbols_quarantined: u64,
+}
+
+fn classify_order(order: &Order) -> Option<OrderClass> {
+    match order.state {
+        OrderState::Accepted | OrderState::PartiallyFilled => Some(OrderClass::Open),
+        OrderState::Pending => Some(OrderClass::Pending),
+        OrderState::Active if order.parent_order_id.is_some() => Some(OrderClass::Protective),
+        _ => None,
+    }
+}
 
 /// Node counters and gauges.
 #[derive(Debug, Default)]
@@ -58,6 +85,7 @@ pub struct NodeMetrics {
     pub(crate) http_requests: Mutex<BTreeMap<(String, u16), u64>>,
     pub(crate) http_request_micros: Mutex<BTreeMap<String, u64>>,
     pub(crate) last_observed_leader: AtomicU64,
+    gauges: Mutex<GaugeState>,
     rejections: Mutex<BTreeMap<String, u64>>,
 }
 
@@ -357,6 +385,8 @@ impl ApplyObserver for NodeMetrics {
         } else {
             self.commands_ok.fetch_add(1, Ordering::Relaxed);
         }
+        let mut position_delta: i64 = 0;
+        let mut order_ids: Vec<OrderId> = Vec::new();
         for event in events {
             match &event.payload {
                 #[cfg(test)]
@@ -369,11 +399,38 @@ impl ApplyObserver for NodeMetrics {
                 EventPayload::NbpWriteOff { .. } => {
                     self.nbp_writeoffs.fetch_add(1, Ordering::Relaxed);
                 }
-                EventPayload::OrderExpired { .. } => {
-                    self.orders_expired.fetch_add(1, Ordering::Relaxed);
-                }
-                EventPayload::OrderModified { .. } => {
-                    self.orders_modified.fetch_add(1, Ordering::Relaxed);
+                EventPayload::OrderExpired { order_id, .. }
+                | EventPayload::OrderModified { order_id, .. }
+                | EventPayload::OrderCancelled { order_id, .. }
+                | EventPayload::OrderAccepted { order_id, .. }
+                | EventPayload::OrderFilled { order_id, .. } => {
+                    if !order_ids.contains(order_id) {
+                        order_ids.push(*order_id);
+                    }
+                    match &event.payload {
+                        EventPayload::OrderExpired { .. } => {
+                            self.orders_expired.fetch_add(1, Ordering::Relaxed);
+                        }
+                        EventPayload::OrderModified { .. } => {
+                            self.orders_modified.fetch_add(1, Ordering::Relaxed);
+                        }
+                        EventPayload::OrderCancelled { reason, .. } => {
+                            self.orders_cancelled.fetch_add(1, Ordering::Relaxed);
+                            if reason == "oco_sibling" {
+                                self.oco_cancelled.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        EventPayload::OrderFilled { order_id, .. }
+                            if state
+                                .orders
+                                .get(order_id)
+                                .map(|order| order.triggered)
+                                .unwrap_or(false) =>
+                        {
+                            self.orders_triggered.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
                 }
                 EventPayload::TickRejected { .. } => {
                     self.ticks_rejected.fetch_add(1, Ordering::Relaxed);
@@ -381,67 +438,103 @@ impl ApplyObserver for NodeMetrics {
                 EventPayload::BarClosed { .. } => {
                     self.bars_closed.fetch_add(1, Ordering::Relaxed);
                 }
-                EventPayload::OrderCancelled { reason, .. } => {
-                    self.orders_cancelled.fetch_add(1, Ordering::Relaxed);
-                    if reason == "oco_sibling" {
-                        self.oco_cancelled.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                EventPayload::OrderFilled { order_id, .. }
-                    if state
-                        .orders
-                        .get(order_id)
-                        .map(|order| order.triggered)
-                        .unwrap_or(false) =>
-                {
-                    self.orders_triggered.fetch_add(1, Ordering::Relaxed);
-                }
+                EventPayload::PositionOpened { .. } => position_delta += 1,
+                EventPayload::PositionClosed { .. } => position_delta -= 1,
                 _ => {}
             }
+        }
+        if let Some(order_id) = response.order_id {
+            if !order_ids.contains(&order_id) {
+                order_ids.push(order_id);
+            }
+        }
+        if let Ok(mut gauges) = self.gauges.lock() {
+            gauges.positions_open = (gauges.positions_open as i64 + position_delta).max(0) as u64;
+            for order_id in order_ids {
+                if let Some(old) = gauges.classes.remove(&order_id) {
+                    match old {
+                        OrderClass::Open => {
+                            gauges.orders_open = gauges.orders_open.saturating_sub(1);
+                        }
+                        OrderClass::Pending => {
+                            gauges.pending_orders = gauges.pending_orders.saturating_sub(1);
+                        }
+                        OrderClass::Protective => {
+                            gauges.protective_orders = gauges.protective_orders.saturating_sub(1);
+                        }
+                    }
+                }
+                if let Some(new) = state.orders.get(&order_id).and_then(classify_order) {
+                    match new {
+                        OrderClass::Open => gauges.orders_open += 1,
+                        OrderClass::Pending => gauges.pending_orders += 1,
+                        OrderClass::Protective => gauges.protective_orders += 1,
+                    }
+                    gauges.classes.insert(order_id, new);
+                }
+            }
+            gauges.symbols_quarantined = state
+                .market_states
+                .values()
+                .filter(|market| market.quarantined)
+                .count() as u64;
+            self.positions_open
+                .store(gauges.positions_open, Ordering::Relaxed);
+            self.orders_open
+                .store(gauges.orders_open, Ordering::Relaxed);
+            self.pending_orders
+                .store(gauges.pending_orders, Ordering::Relaxed);
+            self.protective_orders
+                .store(gauges.protective_orders, Ordering::Relaxed);
+            self.symbols_quarantined
+                .store(gauges.symbols_quarantined, Ordering::Relaxed);
         }
         self.last_seq.store(state.last_seq.get(), Ordering::Relaxed);
         self.raft_last_applied.store(log_index, Ordering::Relaxed);
     }
 }
 
-pub(crate) fn refresh_gauges(metrics: &NodeMetrics, state: &State) {
-    let positions: usize = state.accounts.values().map(|a| a.positions.len()).sum();
-    let orders_open = state
-        .orders
-        .values()
-        .filter(|o| matches!(o.state, OrderState::Accepted | OrderState::PartiallyFilled))
-        .count();
-    let pending = state
-        .orders
-        .values()
-        .filter(|o| o.state == OrderState::Pending)
-        .count();
-    let protective = state
-        .orders
-        .values()
-        .filter(|o| o.state == OrderState::Active && o.parent_order_id.is_some())
-        .count();
-    metrics
-        .positions_open
-        .store(positions as u64, Ordering::Relaxed);
-    metrics
-        .orders_open
-        .store(orders_open as u64, Ordering::Relaxed);
-    metrics
-        .pending_orders
-        .store(pending as u64, Ordering::Relaxed);
-    metrics
-        .protective_orders
-        .store(protective as u64, Ordering::Relaxed);
-    let quarantined = state
-        .market_states
-        .values()
-        .filter(|market| market.quarantined)
-        .count();
-    metrics
-        .symbols_quarantined
-        .store(quarantined as u64, Ordering::Relaxed);
+impl NodeMetrics {
+    /// Rebuild gauge caches after opening or restoring a snapshot, outside the trade path.
+    pub(crate) fn init_gauges(&self, state: &State) {
+        let mut gauges = self.gauges.lock().unwrap_or_else(|p| p.into_inner());
+        gauges.classes.clear();
+        gauges.positions_open = state
+            .accounts
+            .values()
+            .map(|a| a.positions.len() as u64)
+            .sum();
+        gauges.orders_open = 0;
+        gauges.pending_orders = 0;
+        gauges.protective_orders = 0;
+        for (order_id, order) in &state.orders {
+            if let Some(class) = classify_order(order) {
+                match class {
+                    OrderClass::Open => gauges.orders_open += 1,
+                    OrderClass::Pending => gauges.pending_orders += 1,
+                    OrderClass::Protective => gauges.protective_orders += 1,
+                }
+                gauges.classes.insert(*order_id, class);
+            }
+        }
+        gauges.symbols_quarantined = state
+            .market_states
+            .values()
+            .filter(|market| market.quarantined)
+            .count() as u64;
+        self.positions_open
+            .store(gauges.positions_open, Ordering::Relaxed);
+        self.orders_open
+            .store(gauges.orders_open, Ordering::Relaxed);
+        self.pending_orders
+            .store(gauges.pending_orders, Ordering::Relaxed);
+        self.protective_orders
+            .store(gauges.protective_orders, Ordering::Relaxed);
+        self.symbols_quarantined
+            .store(gauges.symbols_quarantined, Ordering::Relaxed);
+    }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,7 +548,7 @@ mod tests {
     };
 
     #[test]
-    fn on_apply_does_not_refresh_gauges_but_metrics_refresh_does() {
+    fn on_apply_updates_gauges_incrementally_and_init_rebuilds() {
         let ts = 1_000_000_000u64;
         let mut state = State::new(ShardId::new(0));
         for spec in demo_symbols() {
@@ -539,10 +632,12 @@ mod tests {
 
         let metrics = NodeMetrics::default();
         metrics.on_apply(&outcome.response, &outcome.events, &state, 1);
-        assert_eq!(metrics.pending_orders.load(Ordering::Relaxed), 0);
-        assert_eq!(metrics.orders_open.load(Ordering::Relaxed), 0);
-        refresh_gauges(&metrics, &state);
         assert_eq!(metrics.pending_orders.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.orders_open.load(Ordering::Relaxed), 0);
         assert_eq!(metrics.positions_open.load(Ordering::Relaxed), 0);
+        let rebuilt = NodeMetrics::default();
+        rebuilt.init_gauges(&state);
+        assert_eq!(rebuilt.pending_orders.load(Ordering::Relaxed), 1);
+        assert_eq!(rebuilt.positions_open.load(Ordering::Relaxed), 0);
     }
 }
