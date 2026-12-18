@@ -62,24 +62,38 @@ fn envelope(command: Command, key: &str, account: Option<AccountId>, ts: u64) ->
 struct Harness {
     state: State,
     account_id: AccountId,
+    symbol_id: SymbolId,
     key_seq: u64,
 }
 
 impl Harness {
     fn new(spec: SymbolSpec) -> Self {
         let mut state = State::new(SHARD);
+        let symbol_id = spec.symbol_id;
         assert!(state.add_symbol(spec));
+        let account_id = Self::funded_account(&mut state, "first");
+        let mut h = Self {
+            state,
+            account_id,
+            symbol_id,
+            key_seq: 0,
+        };
+        h.quote("1.08421", "1.08433", TS);
+        h
+    }
+
+    fn funded_account(state: &mut State, key: &str) -> AccountId {
         let open = envelope(
             Command::OpenAccount {
                 currency: "USD".into(),
                 leverage: 100,
                 group_id: GroupId::new(1),
             },
-            "open",
+            &format!("open-{key}"),
             None,
             TS,
         );
-        let out = apply_command(&mut state, &open, Timestamp::from_micros(TS), 1);
+        let out = apply_command(state, &open, Timestamp::from_micros(TS), 1);
         let account_id = out.response.account_id.unwrap();
         let deposit = envelope(
             Command::Deposit {
@@ -87,22 +101,16 @@ impl Harness {
                 currency: "USD".into(),
                 reference: "seed".into(),
             },
-            "deposit",
+            &format!("deposit-{key}"),
             Some(account_id),
             TS,
         );
         assert!(
-            apply_command(&mut state, &deposit, Timestamp::from_micros(TS), 1)
+            apply_command(state, &deposit, Timestamp::from_micros(TS), 1)
                 .response
                 .is_ok()
         );
-        let mut h = Self {
-            state,
-            account_id,
-            key_seq: 0,
-        };
-        h.quote("1.08421", "1.08433", TS);
-        h
+        account_id
     }
 
     fn next_key(&mut self, prefix: &str) -> String {
@@ -118,7 +126,7 @@ impl Harness {
     fn quote(&mut self, bid: &str, ask: &str, ts: u64) -> relia_core::ApplyOutcome {
         let env = envelope(
             Command::RecordQuote {
-                symbol_id: SYMBOL,
+                symbol_id: self.symbol_id,
                 bid: price(bid),
                 ask: price(ask),
                 quote_seq: ts,
@@ -149,7 +157,7 @@ impl Harness {
         self.apply(
             Command::PlaceOrderV2 {
                 client_order_id: key.clone(),
-                symbol_id: SYMBOL,
+                symbol_id: self.symbol_id,
                 side,
                 order_type,
                 qty: qty(qty_value),
@@ -447,6 +455,165 @@ fn cancel_one_protective_cancels_sibling_and_partial_close_adjusts_remaining() {
     assert_eq!(h.state.orders[&active[1]].state, OrderState::Cancelled);
     assert_indexes(&h.state);
     let _ = entry_id;
+}
+
+#[test]
+fn protection_changes_stay_with_the_position_and_preserve_pending_fifo() {
+    for closed_limits in [0, 64] {
+        check_protection_changes(closed_limits);
+    }
+}
+
+fn check_protection_changes(closed_limits: usize) {
+    let mut h = Harness::new(spec_with(0));
+    for i in 0..closed_limits {
+        let order_id = h
+            .place_v2(
+                Side::Buy,
+                OrderType::Limit,
+                "0.01",
+                Some("1.00000"),
+                None,
+                None,
+                None,
+                TimeInForce::Gtc,
+                TS,
+            )
+            .response
+            .order_id
+            .unwrap();
+        assert!(h
+            .apply(
+                Command::CancelOrder { order_id },
+                &format!("history-cancel-{i}"),
+                TS
+            )
+            .response
+            .is_ok());
+    }
+    let target = h.account_id;
+    let other = Harness::funded_account(&mut h.state, "other");
+    let other_symbol = SymbolId::new(1002);
+    assert!(h.state.add_symbol(SymbolSpec {
+        symbol_id: other_symbol,
+        symbol: "GBPUSD".into(),
+        display_name: "GBP/USD".into(),
+        ..spec_with(0)
+    }));
+
+    let bracket = |h: &mut Harness, size, stop, ts| {
+        let out = h.place_v2(
+            Side::Buy,
+            OrderType::Market,
+            size,
+            None,
+            None,
+            Some(stop),
+            Some("1.10000"),
+            TimeInForce::Gtc,
+            ts,
+        );
+        let parent = out.response.order_id.unwrap();
+        let legs: Vec<_> = active_protective_ids(&h.state, h.account_id)
+            .into_iter()
+            .filter(|id| h.state.orders[id].parent_order_id == Some(parent))
+            .collect();
+        let pair: [OrderId; 2] = legs.try_into().unwrap();
+        (out, pair)
+    };
+    h.account_id = other;
+    let (_, other_account_legs) = bracket(&mut h, "4.00", "1.05000", TS + 1);
+    h.account_id = target;
+    h.symbol_id = other_symbol;
+    assert!(h.quote("1.08421", "1.08433", TS + 2).response.is_ok());
+    let (_, other_symbol_legs) = bracket(&mut h, "5.00", "1.08000", TS + 3);
+    let unrelated: Vec<_> = other_account_legs
+        .into_iter()
+        .chain(other_symbol_legs)
+        .map(|id| h.state.orders[&id].clone())
+        .collect();
+
+    h.symbol_id = SYMBOL;
+    let (_, old) = bracket(&mut h, "1.00", "1.08000", TS + 4);
+    let (replace, [sl, tp]) = bracket(&mut h, "2.00", "1.08000", TS + 5);
+    let cancelled: Vec<_> = replace
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::OrderCancelled { order_id, reason } => Some((*order_id, reason.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cancelled, old.map(|id| (id, "replaced")));
+    let history = old.map(|id| h.state.orders[&id].clone());
+    let pending = [TS + 6, TS + 7].map(|ts| {
+        h.place_v2(
+            Side::Buy,
+            OrderType::Limit,
+            "0.25",
+            Some("1.08000"),
+            None,
+            None,
+            None,
+            TimeInForce::Gtc,
+            ts,
+        )
+        .response
+        .order_id
+        .unwrap()
+    });
+
+    let partial = h.apply(
+        Command::ClosePosition {
+            symbol_id: SYMBOL,
+            qty: Some(qty("1.00")),
+        },
+        "partial",
+        TS + 8,
+    );
+    let modified: Vec<_> = partial
+        .events
+        .iter()
+        .filter_map(|e| match e.payload {
+            EventPayload::OrderModified { order_id, qty, .. } => Some((order_id, qty)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(modified, [sl, tp].map(|id| (id, qty("2.00"))));
+    for id in [sl, tp] {
+        assert_eq!(h.state.orders[&id].qty, qty("2.00"));
+    }
+    assert_indexes(&h.state);
+
+    // The stop and both ordinary limits cross on the same quote.
+    let tick = h.quote("1.07980", "1.07990", TS + 9);
+    let actions: Vec<_> = tick
+        .events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::OrderFilled { order_id, .. } => Some((*order_id, "filled")),
+            EventPayload::OrderCancelled { order_id, reason } => Some((*order_id, reason.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            (sl, "filled"),
+            (tp, "oco_sibling"),
+            (pending[0], "filled"),
+            (pending[1], "filled")
+        ]
+    );
+    assert_eq!(h.state.orders[&tp].state, OrderState::Cancelled);
+    assert_eq!(
+        h.state.accounts[&target].positions[&SYMBOL].qty,
+        qty("0.50")
+    );
+    for order in unrelated.into_iter().chain(history) {
+        assert_eq!(h.state.orders[&order.id], order);
+    }
+    assert_indexes(&h.state);
 }
 
 #[test]

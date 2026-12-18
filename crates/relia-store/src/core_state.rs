@@ -23,11 +23,16 @@ use relia_types::{
     Timestamp,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::{watch, Mutex as AsyncMutex};
 
+use crate::diagnostics::{Stage, Timer};
 use crate::error::StoreError;
+use crate::meta::StagedWrite;
 #[cfg(test)]
 use crate::raft::log_id_from_parts;
-use crate::raft::{storage_io, ReliaRaftConfig};
+use crate::raft::{storage_io, wal_to_entry, ReliaRaftConfig, WalLogStore};
+#[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+use crate::segmented::{InstallIntent, SnapshotStamp};
 use crate::snapshot::{SnapshotManifest, SnapshotStore};
 
 /// Current `LogCommand` payload version.
@@ -920,29 +925,285 @@ impl StateV1 {
 
 struct CoreInner {
     data: CoreStateData,
-    snapshots: SnapshotStore,
-    shard_id: u32,
     observer: Option<Arc<dyn ApplyObserver>>,
+}
+
+pub(crate) type DurableSnapshot = Result<Option<LogId<u64>>, ()>;
+
+#[derive(Clone)]
+enum ReplayLog {
+    Wal(WalLogStore),
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    Segmented(crate::SegmentedLogStore),
+}
+
+struct Publication {
+    generation: u64,
+    current: Option<(SnapshotMeta<u64, BasicNode>, SnapshotManifest)>,
+}
+
+struct Snapshots {
+    store: SnapshotStore,
+    writers: Arc<AsyncMutex<()>>,
+    readers: Arc<AsyncMutex<()>>,
+    published: Mutex<Publication>,
+    durable: watch::Sender<DurableSnapshot>,
+    #[cfg(test)]
+    before_publish: Mutex<Option<PublishHook>>,
+}
+
+#[cfg(test)]
+type PublishHook = Box<dyn FnOnce() -> Result<(), StoreError> + Send>;
+
+#[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+struct SnapshotPanicGuard<'a>(&'a watch::Sender<DurableSnapshot>);
+
+#[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+impl Drop for SnapshotPanicGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.send_replace(Err(()));
+        }
+    }
 }
 
 /// openraft state machine over the deterministic [`State`].
 #[derive(Clone)]
 pub struct CoreStateMachine {
     inner: Arc<Mutex<CoreInner>>,
+    snapshots: Arc<Snapshots>,
+    shard_id: u32,
+    replay: Option<(ReplayLog, Arc<State>)>,
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    raft_lifetime: Option<watch::Sender<()>>,
 }
 
 impl fmt::Debug for CoreStateMachine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CoreStateMachine")
-            .field("shard_id", &self.inner.lock().map(|g| g.shard_id).ok())
+            .field("shard_id", &self.shard_id)
             .finish()
     }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, StoreError> {
+    let _wait = Timer::scope(Stage::StateLockWait, None, 1);
     mutex
         .lock()
         .map_err(|_| StoreError::Io(std::io::Error::other("core state mutex poisoned")))
+}
+
+fn snapshot_io(error: StoreError, verb: ErrorVerb) -> StorageError<u64> {
+    storage_io(error, ErrorSubject::Snapshot(None), verb)
+}
+
+fn snapshot_unavailable() -> StoreError {
+    StoreError::Io(std::io::Error::other(
+        "snapshot publication failed; reopen storage",
+    ))
+}
+
+fn snapshot_meta(data: &CoreStateData) -> SnapshotMeta<u64, BasicNode> {
+    let index = data.last_applied.map_or(0, |id| id.index);
+    SnapshotMeta {
+        last_log_id: data.last_applied,
+        last_membership: data.last_membership.clone(),
+        snapshot_id: format!("snap-{index}"),
+    }
+}
+
+fn encode_snapshot(data: &CoreStateData) -> Result<Vec<u8>, StoreError> {
+    postcard::to_allocvec(data)
+        .map_err(|err| StoreError::Serialization(format!("snapshot encode: {err}")))
+}
+
+pub(crate) fn covers_snapshot(last: Option<LogId<u64>>, requested: LogId<u64>) -> bool {
+    last.is_some_and(|id| id.index > requested.index || id == requested)
+}
+
+#[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+fn validate_fixture_cut(data: &CoreStateData) -> Result<(), StoreError> {
+    let membership = &data.last_membership;
+    if data.state.schema_version != CORE_SCHEMA_VERSION
+        || match *membership.log_id() {
+            None => membership != &StoredMembership::default(),
+            Some(m) => !data.last_applied.is_some_and(|a| {
+                a == m
+                    || (a.index > m.index
+                        && (a.leader_id == m.leader_id || a.leader_id.term > m.leader_id.term))
+            }),
+        }
+    {
+        return Err(StoreError::CorruptSnapshot(
+            "invalid fixture state schema or membership cutoff".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+fn check_fixture_snapshot_size(manifest: &SnapshotManifest, body: &[u8]) -> Result<(), StoreError> {
+    // stage fills the checksum after this check. Budget its largest postcard encoding.
+    let mut manifest = manifest.clone();
+    manifest.body_checksum = u32::MAX;
+    let size = postcard::experimental::serialized_size(&(&manifest, body))
+        .map_err(|e| StoreError::Serialization(e.to_string()))?;
+    if size as u64 > crate::SegmentedLogStore::MAX_SNAPSHOT_FILE {
+        return Err(StoreError::CorruptSnapshot(
+            "fixture snapshot file exceeds 256 MiB".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+fn check_install_history(live: &CoreStateData, incoming: &CoreStateData) -> Result<(), StoreError> {
+    let new = incoming
+        .last_applied
+        .ok_or_else(|| StoreError::CorruptSnapshot("empty remote snapshot cutoff".into()))?;
+    if let Some(prev) = live.last_applied {
+        let compatible = if new == prev {
+            live.state == incoming.state && live.last_membership == incoming.last_membership
+        } else {
+            new.index > prev.index
+                && (new.leader_id == prev.leader_id || new.leader_id.term > prev.leader_id.term)
+                && incoming.state.last_seq >= live.state.last_seq
+                && (incoming.last_membership == live.last_membership
+                    || incoming.last_membership.log_id().is_some_and(|m| {
+                        m.index > prev.index
+                            && (m.leader_id == prev.leader_id
+                                || m.leader_id.term > prev.leader_id.term)
+                    }))
+        };
+        if !compatible {
+            return Err(StoreError::CorruptSnapshot(
+                "remote snapshot conflicts with applied state or membership".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Snapshots {
+    fn publication(&self) -> Result<MutexGuard<'_, Publication>, StoreError> {
+        let publication = self.published.lock().map_err(|_| snapshot_unavailable())?;
+        if self.durable.borrow().is_err() {
+            return Err(snapshot_unavailable());
+        }
+        Ok(publication)
+    }
+
+    fn publish(
+        &self,
+        generation: u64,
+        meta: SnapshotMeta<u64, BasicNode>,
+        manifest: SnapshotManifest,
+        staged: StagedWrite,
+    ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        {
+            let hook = self.before_publish.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook()?;
+            }
+        }
+        let mut published = self.publication()?;
+        if published.generation != generation {
+            return Err(StoreError::CorruptSnapshot(
+                "snapshot writer lost its generation".into(),
+            ));
+        }
+        if let Err(err) = staged.publish() {
+            // Rename may already have succeeded. Never pair the new file with old metadata.
+            let _ = self.durable.send_replace(Err(()));
+            return Err(err);
+        }
+        let last = meta.last_log_id;
+        published.generation += 1;
+        published.current = Some((meta, manifest));
+        let _ = self.durable.send_replace(Ok(last));
+        Ok(())
+    }
+
+    fn read(&self) -> Result<Option<Snapshot<ReliaRaftConfig>>, StoreError> {
+        let (file, meta, manifest) = {
+            let published = self.publication()?;
+            let Some((meta, manifest)) = &published.current else {
+                return Ok(None);
+            };
+            let file = self
+                .store
+                .open_current()?
+                .ok_or_else(snapshot_unavailable)?;
+            (file, meta.clone(), manifest.clone())
+        };
+        // The open file still points to this generation after a later rename.
+        let record = SnapshotStore::read_record(file)?;
+        if record.manifest != manifest {
+            return Err(StoreError::CorruptSnapshot(
+                "snapshot manifest changed".into(),
+            ));
+        }
+        let body = if manifest.schema_version == CORE_SCHEMA_VERSION {
+            record.body
+        } else {
+            let (data, _) = decode_state_data_version(&record.body, manifest.schema_version)?;
+            encode_snapshot(&data)?
+        };
+        Ok(Some(Snapshot {
+            meta,
+            snapshot: Box::new(Cursor::new(body)),
+        }))
+    }
+
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    fn fixture_base(
+        &self,
+        shard: u32,
+    ) -> Result<(u64, Option<(SnapshotStamp, CoreStateData)>), StoreError> {
+        let publication = self.publication()?;
+        let base = match (&publication.current, self.store.load()?) {
+            (None, None) => None,
+            (Some((meta, manifest)), Some(record)) if record.manifest == *manifest => {
+                let (data, legacy_hash) =
+                    decode_state_data_version(&record.body, manifest.schema_version)?;
+                validate_fixture_cut(&data)?;
+                let at = data.last_applied;
+                let hash = match legacy_hash {
+                    Some(hash) => hash,
+                    None => state_hash(&data.state)?,
+                };
+                if meta.last_log_id != at
+                    || meta.last_membership != data.last_membership
+                    || data.state.shard_id.get() != shard
+                    || manifest.shard_id != shard
+                    || hash != manifest.state_hash
+                    || manifest.last_applied_seq != data.state.last_seq.get()
+                    || manifest.last_log_index != at.map_or(0, |id| id.index)
+                    || manifest.last_log_term != at.map_or(0, |id| id.leader_id.term)
+                    || !manifest.quote_seqs.iter().map(|(s, q)| (*s, *q)).eq(data
+                        .state
+                        .quotes
+                        .iter()
+                        .map(|(s, q)| (s.get(), q.quote_seq)))
+                {
+                    return Err(StoreError::CorruptSnapshot(
+                        "fixture snapshot body conflicts with manifest or Raft metadata".into(),
+                    ));
+                }
+                Some((SnapshotStamp::new(at, &record.body), data))
+            }
+            _ => {
+                return Err(StoreError::CorruptSnapshot(
+                    "fixture snapshot file changed".into(),
+                ))
+            }
+        };
+        if *self.durable.borrow() != Ok(base.as_ref().and_then(|(stamp, _)| stamp.cut)) {
+            return Err(snapshot_unavailable());
+        }
+        Ok((publication.generation, base))
+    }
 }
 
 fn snapshot_manifest(shard_id: u32, data: &CoreStateData) -> Result<SnapshotManifest, StoreError> {
@@ -1121,6 +1382,7 @@ fn decode_state_data_compat(body: &[u8]) -> Result<CoreStateData, StoreError> {
 }
 
 type AppliedState = (Option<LogId<u64>>, StoredMembership<u64, BasicNode>);
+type EncodedCut = (Vec<u8>, SnapshotMeta<u64, BasicNode>, SnapshotManifest);
 
 impl CoreStateMachine {
     /// Open the state machine, restoring the persisted snapshot when present.
@@ -1133,7 +1395,7 @@ impl CoreStateMachine {
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir)?;
         let snapshots = SnapshotStore::new(dir);
-        let data = match snapshots.load()? {
+        let (data, current) = match snapshots.load()? {
             Some(record) => {
                 if record.manifest.shard_id != shard_id {
                     return Err(StoreError::CorruptSnapshot(format!(
@@ -1152,22 +1414,114 @@ impl CoreStateMachine {
                         "snapshot state hash mismatch".into(),
                     ));
                 }
-                data
+                let meta = snapshot_meta(&data);
+                (data, Some((meta, record.manifest)))
             }
-            None => CoreStateData {
-                last_applied: None,
-                last_membership: StoredMembership::default(),
-                state: initial_state,
-            },
+            None => (
+                CoreStateData {
+                    last_applied: None,
+                    last_membership: StoredMembership::default(),
+                    state: initial_state,
+                },
+                None,
+            ),
         };
+        let durable = watch::Sender::new(Ok(data.last_applied));
         Ok(Self {
-            inner: Arc::new(Mutex::new(CoreInner {
-                data,
-                snapshots,
-                shard_id,
-                observer,
-            })),
+            inner: Arc::new(Mutex::new(CoreInner { data, observer })),
+            snapshots: Arc::new(Snapshots {
+                store: snapshots,
+                writers: Arc::new(AsyncMutex::new(())),
+                readers: Arc::new(AsyncMutex::new(())),
+                published: Mutex::new(Publication {
+                    generation: 0,
+                    current,
+                }),
+                durable,
+                #[cfg(test)]
+                before_publish: Mutex::new(None),
+            }),
+            shard_id,
+            replay: None,
+            #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+            raft_lifetime: None,
         })
+    }
+
+    /// Build snapshots from the durable cut and committed WAL rather than cloning live state.
+    pub fn with_snapshot_replay(mut self, log: WalLogStore, initial_state: State) -> Self {
+        self.replay = Some((ReplayLog::Wal(log), Arc::new(initial_state)));
+        self
+    }
+
+    /// Build fixture snapshots by replaying a pinned, synced journal prefix without observers.
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    pub fn with_segmented_snapshot_replay(
+        mut self,
+        log: crate::SegmentedLogStore,
+        initial_state: State,
+    ) -> Result<Self, StoreError> {
+        log.check_snapshot_fence(&self.durable_snapshot())?;
+        {
+            let inner = lock(&self.inner)?;
+            let published = self.snapshots.publication()?;
+            if initial_state.shard_id.get() != self.shard_id
+                || (published.current.is_none()
+                    && (inner.data.last_applied.is_some() || inner.data.state != initial_state))
+            {
+                return Err(StoreError::CorruptSnapshot(
+                    "fixture replay genesis does not match initial state".into(),
+                ));
+            }
+        }
+        self.replay = Some((ReplayLog::Segmented(log), Arc::new(initial_state)));
+        Ok(self)
+    }
+
+    /// Pass this clone to Raft. Receiver closure means its apply and snapshot-writer clones dropped.
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    pub fn fixture_raft_handle(&self) -> (Self, watch::Receiver<()>) {
+        let (sender, drained) = watch::channel(());
+        let mut machine = self.clone();
+        machine.raft_lifetime = Some(sender);
+        (machine, drained)
+    }
+
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    pub(crate) fn fixture_snapshot(
+        &self,
+        root: &Path,
+        shard: u32,
+    ) -> Result<watch::Receiver<DurableSnapshot>, StoreError> {
+        let store = &self.snapshots.store;
+        let dir = store.path().parent().ok_or_else(snapshot_unavailable)?;
+        if self.shard_id != shard || dir.canonicalize()? != root.canonicalize()? {
+            return Err(StoreError::CorruptSnapshot(
+                "snapshot fence belongs to a different fixture".into(),
+            ));
+        }
+        // The caller has now locked the root. Do not bind stale state read before the lock.
+        let inner = lock(&self.inner)?;
+        let data = &inner.data;
+        let (_, base) = self.snapshots.fixture_base(shard)?;
+        let consistent = match base {
+            None => data.last_applied.is_none(),
+            Some((_, disk)) => {
+                disk.last_applied == data.last_applied
+                    && disk.last_membership == data.last_membership
+                    && disk.state == data.state
+            }
+        };
+        if !consistent || data.state.shard_id.get() != shard {
+            return Err(StoreError::CorruptSnapshot(
+                "fixture snapshot no longer matches its shard, state, or manifest".into(),
+            ));
+        }
+        Ok(self.durable_snapshot())
+    }
+
+    pub(crate) fn durable_snapshot(&self) -> watch::Receiver<DurableSnapshot> {
+        self.snapshots.durable.subscribe()
     }
 
     /// Immutable state snapshot cloned on demand for tests and snapshot paths.
@@ -1192,27 +1546,235 @@ impl CoreStateMachine {
 
     /// Current on-disk snapshot manifest, if a snapshot exists.
     pub fn snapshot_manifest(&self) -> Result<Option<SnapshotManifest>, StoreError> {
-        let inner = lock(&self.inner)?;
-        Ok(inner.snapshots.load()?.map(|record| record.manifest))
-    }
-}
-
-impl RaftStateMachine<ReliaRaftConfig> for CoreStateMachine {
-    type SnapshotBuilder = CoreStateMachine;
-
-    async fn applied_state(&mut self) -> Result<AppliedState, StorageError<u64>> {
-        let inner = lock(&self.inner)
-            .map_err(|e| storage_io(e, ErrorSubject::StateMachine, ErrorVerb::Read))?;
-        Ok((inner.data.last_applied, inner.data.last_membership.clone()))
+        Ok(self
+            .snapshots
+            .publication()?
+            .current
+            .as_ref()
+            .map(|(_, manifest)| manifest.clone()))
     }
 
-    async fn apply<I>(&mut self, entries: I) -> Result<Vec<Vec<u8>>, StorageError<u64>>
-    where
-        I: IntoIterator<Item = Entry<ReliaRaftConfig>> + OptionalSend,
-        I::IntoIter: OptionalSend,
-    {
-        let mut inner = lock(&self.inner)
-            .map_err(|e| storage_io(e, ErrorSubject::StateMachine, ErrorVerb::Write))?;
+    async fn snapshot_write<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(Self) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let slot = self.snapshots.writers.clone().lock_owned().await;
+        let machine = self.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            // A cancelled async waiter cannot observe this blocking worker's JoinError.
+            #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+            let _unwind = SnapshotPanicGuard(&machine.snapshots.durable);
+            let result = work(machine.clone());
+            if result.is_err() {
+                let _ = machine.snapshots.durable.send_replace(Err(()));
+            }
+            result
+        })
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(err) => {
+                let _ = self.snapshots.durable.send_replace(Err(()));
+                Err(StoreError::Io(std::io::Error::other(err)))
+            }
+        }
+    }
+
+    fn encode_cut(&self, data: &CoreStateData) -> Result<EncodedCut, StoreError> {
+        let encode = Timer::start();
+        let body = encode_snapshot(data)?;
+        let meta = snapshot_meta(data);
+        let manifest = snapshot_manifest(self.shard_id, data)?;
+        encode.finish(Stage::SnapshotEncode, meta.last_log_id, 1);
+        Ok((body, meta, manifest))
+    }
+
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    fn install_fixture_cut(
+        &self,
+        log: &crate::SegmentedLogStore,
+        meta: &SnapshotMeta<u64, BasicNode>,
+        bytes: Vec<u8>,
+    ) -> Result<(), StoreError> {
+        const MAX_BODY: usize = crate::SegmentedLogStore::MAX_SNAPSHOT_FILE as usize;
+        if bytes.len() > MAX_BODY {
+            return Err(StoreError::CorruptSnapshot(
+                "fixture snapshot exceeds 256 MiB".into(),
+            ));
+        }
+        let (data, native) = match decode_state_data(&bytes) {
+            Ok(data) => (data, true),
+            Err(_) => (decode_state_data_compat(&bytes)?, false),
+        };
+        validate_fixture_cut(&data)?;
+        if data.last_applied != meta.last_log_id
+            || data.last_membership != meta.last_membership
+            || data.state.shard_id.get() != self.shard_id
+        {
+            return Err(StoreError::CorruptSnapshot(
+                "remote snapshot metadata or shard mismatch".into(),
+            ));
+        }
+        log.check_snapshot_fence(&self.durable_snapshot())?;
+        let root = self
+            .snapshots
+            .store
+            .path()
+            .parent()
+            .ok_or_else(snapshot_unavailable)?
+            .to_owned();
+        let encoded_size = postcard::experimental::serialized_size(&data)
+            .map_err(|e| StoreError::Serialization(e.to_string()))?;
+        if encoded_size > MAX_BODY {
+            return Err(StoreError::CorruptSnapshot(
+                "upcast fixture snapshot exceeds 256 MiB".into(),
+            ));
+        }
+        let (body, meta, manifest) = self.encode_cut(&data)?;
+        if native && bytes != body {
+            return Err(StoreError::CorruptSnapshot(
+                "noncanonical remote snapshot body".into(),
+            ));
+        }
+        drop(bytes);
+        let new = SnapshotStamp::new(meta.last_log_id, &body);
+        let (generation, base) = self.snapshots.fixture_base(self.shard_id)?;
+        check_install_history(&lock(&self.inner)?.data, &data)?;
+        let old = base.map(|(stamp, _)| stamp);
+        if old == Some(new) {
+            return Ok(());
+        }
+        if old.is_some_and(|s| s.cut == new.cut) {
+            return Err(StoreError::CorruptSnapshot(
+                "different snapshot bytes at same cut".into(),
+            ));
+        }
+        // Fail before staging when the final file (including its manifest and checksum)
+        // could not be reopened within the fixture recovery budget.
+        check_fixture_snapshot_size(&manifest, &body)?;
+        let (manifest, staged) = self.snapshots.store.stage(manifest, &body)?;
+        drop(body);
+        let intent = InstallIntent { old, new };
+        let machine = self.clone();
+        // snapshot_write retains the publication slot until this blocking call returns, even on async cancellation.
+        log.install_fixture_snapshot(intent, move || {
+            if crate::segmented::disk_stamp(&root, old.and_then(|s| s.cut))? != old {
+                return Err(StoreError::CorruptSnapshot(
+                    "old snapshot changed after install prepare".into(),
+                ));
+            }
+            let mut inner = lock(&machine.inner)?;
+            check_install_history(&inner.data, &data)?;
+            machine
+                .snapshots
+                .publish(generation, meta, manifest, staged)?;
+            let previous = std::mem::replace(&mut inner.data, data);
+            drop(inner);
+            drop(previous);
+            Ok(())
+        })
+    }
+
+    fn reconstruct_cut(
+        &self,
+        log: &ReplayLog,
+        initial: &State,
+    ) -> Result<CoreStateData, StoreError> {
+        let (at, membership, seq, quotes) = {
+            let inner = lock(&self.inner)?;
+            let hold = Timer::start();
+            let cut = (
+                inner.data.last_applied,
+                inner.data.last_membership.clone(),
+                inner.data.state.last_seq,
+                inner
+                    .data
+                    .state
+                    .quotes
+                    .iter()
+                    .map(|(id, quote)| (id.get(), quote.quote_seq))
+                    .collect::<BTreeMap<_, _>>(),
+            );
+            let hold = hold.stop();
+            drop(inner);
+            hold.record(Stage::SnapshotLockHold, cut.0, 1);
+            cut
+        };
+        let capture = Timer::start();
+        let base = self
+            .snapshots
+            .publication()?
+            .current
+            .as_ref()
+            .map(|(meta, _)| meta.last_log_id);
+        let data = match self.snapshots.read()? {
+            Some(snapshot) => decode_state_data(&snapshot.snapshot.into_inner())?,
+            None => CoreStateData {
+                last_applied: None,
+                last_membership: StoredMembership::default(),
+                state: initial.clone(),
+            },
+        };
+        let mut replay = CoreInner {
+            data,
+            observer: None,
+        };
+        if let Some(last) = at.filter(|_| base != Some(at)) {
+            let first = match base.flatten() {
+                None => 0,
+                Some(id) if id.index < last.index => id.index + 1,
+                Some(_) => {
+                    return Err(StoreError::CorruptSnapshot(
+                        "snapshot base conflicts with applied cutoff".into(),
+                    ))
+                }
+            };
+            let mut apply = |entry| {
+                Self::apply_entries(&mut replay, [entry], true)
+                    .map(|_| ())
+                    .map_err(|err| StoreError::CorruptLog(format!("snapshot replay: {err}")))
+            };
+            match log {
+                ReplayLog::Wal(log) => {
+                    for entry in log.pin_snapshot_tail(first, last)?.read()? {
+                        apply(wal_to_entry(entry)?)?;
+                    }
+                }
+                #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+                ReplayLog::Segmented(log) => {
+                    for entry in log.snapshot_entries(base.flatten(), first, last)? {
+                        apply(entry)?;
+                    }
+                }
+            }
+        }
+        let data = replay.data;
+        if data.last_applied != at
+            || data.last_membership != membership
+            || data.state.last_seq != seq
+            || data.state.shard_id.get() != self.shard_id
+            || !data
+                .state
+                .quotes
+                .iter()
+                .map(|(id, quote)| (id.get(), quote.quote_seq))
+                .eq(quotes)
+        {
+            return Err(StoreError::CorruptSnapshot(
+                "replayed snapshot does not match applied cutoff".into(),
+            ));
+        }
+        capture.finish(Stage::SnapshotCapture, at, 1);
+        Ok(data)
+    }
+
+    #[allow(clippy::result_large_err)] // Keep the Raft failure context without boxing on apply.
+    fn apply_entries(
+        inner: &mut CoreInner,
+        entries: impl IntoIterator<Item = Entry<ReliaRaftConfig>>,
+        replay: bool,
+    ) -> Result<Vec<Vec<u8>>, StorageError<u64>> {
         let mut responses = Vec::new();
         let observer = inner.observer.clone();
         for entry in entries {
@@ -1232,6 +1794,8 @@ impl RaftStateMachine<ReliaRaftConfig> for CoreStateMachine {
                     ErrorVerb::Write,
                 ));
             }
+            let apply = Timer::start();
+            let mut response_encoding = None;
             let response = match &entry.payload {
                 EntryPayload::Blank => Vec::new(),
                 EntryPayload::Membership(membership) => {
@@ -1259,13 +1823,21 @@ impl RaftStateMachine<ReliaRaftConfig> for CoreStateMachine {
                             Timestamp::from_micros(log_command.ts_micros),
                             log_id.leader_id.term,
                         );
-                        let encoded = postcard::to_allocvec(&outcome.response).map_err(|e| {
-                            storage_io(
-                                StoreError::Serialization(format!("response encode: {e}")),
-                                ErrorSubject::Apply(log_id),
-                                ErrorVerb::Write,
-                            )
-                        })?;
+                        let encoded = if replay {
+                            Vec::new()
+                        } else {
+                            let encode = Timer::start();
+                            let encoded =
+                                postcard::to_allocvec(&outcome.response).map_err(|e| {
+                                    storage_io(
+                                        StoreError::Serialization(format!("response encode: {e}")),
+                                        ErrorSubject::Apply(log_id),
+                                        ErrorVerb::Write,
+                                    )
+                                })?;
+                            response_encoding = Some((encode.stop(), 1));
+                            encoded
+                        };
                         if let Some(observer) = &observer {
                             observer.on_apply(
                                 &outcome.response,
@@ -1294,7 +1866,8 @@ impl RaftStateMachine<ReliaRaftConfig> for CoreStateMachine {
                                 ErrorVerb::Write,
                             ));
                         }
-                        let mut batch_responses = Vec::with_capacity(batch.items.len());
+                        let mut batch_responses =
+                            Vec::with_capacity(if replay { 0 } else { batch.items.len() });
                         for item in &batch.items {
                             let outcome = apply_command(
                                 &mut inner.data.state,
@@ -1310,23 +1883,57 @@ impl RaftStateMachine<ReliaRaftConfig> for CoreStateMachine {
                                     log_id.index,
                                 );
                             }
-                            batch_responses.push(outcome.response);
+                            if !replay {
+                                batch_responses.push(outcome.response);
+                            }
                         }
-                        postcard::to_allocvec(&batch_responses).map_err(|e| {
+                        if replay {
+                            inner.data.last_applied = Some(log_id);
+                            continue;
+                        }
+                        let encode = Timer::start();
+                        let encoded = postcard::to_allocvec(&batch_responses).map_err(|e| {
                             storage_io(
                                 StoreError::Serialization(format!("batch response encode: {e}")),
                                 ErrorSubject::Apply(log_id),
                                 ErrorVerb::Write,
                             )
-                        })?
+                        })?;
+                        response_encoding = Some((encode.stop(), batch.items.len()));
+                        encoded
                     }
                 },
             };
             inner.data.last_applied = Some(log_id);
-            responses.push(response);
+            if !replay {
+                responses.push(response);
+            }
+            if let Some((encode, items)) = response_encoding {
+                apply.finish(Stage::SmApply, Some(log_id), items);
+                encode.record(Stage::ResponseEncode, Some(log_id), items);
+            }
         }
-        drop(inner);
         Ok(responses)
+    }
+}
+
+impl RaftStateMachine<ReliaRaftConfig> for CoreStateMachine {
+    type SnapshotBuilder = CoreStateMachine;
+
+    async fn applied_state(&mut self) -> Result<AppliedState, StorageError<u64>> {
+        let inner = lock(&self.inner)
+            .map_err(|e| storage_io(e, ErrorSubject::StateMachine, ErrorVerb::Read))?;
+        Ok((inner.data.last_applied, inner.data.last_membership.clone()))
+    }
+
+    async fn apply<I>(&mut self, entries: I) -> Result<Vec<Vec<u8>>, StorageError<u64>>
+    where
+        I: IntoIterator<Item = Entry<ReliaRaftConfig>> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let mut inner = lock(&self.inner)
+            .map_err(|e| storage_io(e, ErrorSubject::StateMachine, ErrorVerb::Write))?;
+        Self::apply_entries(&mut inner, entries, false)
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
@@ -1344,96 +1951,141 @@ impl RaftStateMachine<ReliaRaftConfig> for CoreStateMachine {
         meta: &SnapshotMeta<u64, BasicNode>,
         snapshot: Box<Cursor<Vec<u8>>>,
     ) -> Result<(), StorageError<u64>> {
-        let body = snapshot.into_inner();
-        let data = decode_state_data_compat(&body)
-            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Read))?;
-        if data.last_applied != meta.last_log_id || data.last_membership != meta.last_membership {
-            return Err(storage_io(
-                StoreError::CorruptSnapshot("snapshot body does not match Raft metadata".into()),
-                ErrorSubject::Snapshot(None),
-                ErrorVerb::Read,
-            ));
-        }
-        let mut inner = lock(&self.inner)
-            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Write))?;
-        let manifest = snapshot_manifest(inner.shard_id, &data)
-            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Write))?;
-        let stored_body = postcard::to_allocvec(&data).map_err(|e| {
-            storage_io(
-                StoreError::Serialization(format!("snapshot encode: {e}")),
-                ErrorSubject::Snapshot(None),
-                ErrorVerb::Write,
-            )
-        })?;
-        inner
-            .snapshots
-            .write(manifest, &stored_body)
-            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Write))?;
-        inner.data = data;
-        drop(inner);
-        Ok(())
+        let meta = meta.clone();
+        self.snapshot_write(move |machine| {
+            let snapshots = &machine.snapshots;
+            #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+            if let Some((ReplayLog::Segmented(log), _)) = &machine.replay {
+                return machine.install_fixture_cut(log, &meta, snapshot.into_inner());
+            }
+            let data = decode_state_data_compat(&snapshot.into_inner())?;
+            if data.last_applied != meta.last_log_id
+                || data.last_membership != meta.last_membership
+                || data.state.shard_id.get() != machine.shard_id
+            {
+                return Err(StoreError::CorruptSnapshot(
+                    "snapshot body does not match Raft metadata or shard".into(),
+                ));
+            }
+            let generation = {
+                let published = snapshots.publication()?;
+                if published.current.as_ref().is_some_and(|(current, _)| {
+                    current.last_log_id == meta.last_log_id
+                        || meta
+                            .last_log_id
+                            .is_some_and(|id| covers_snapshot(current.last_log_id, id))
+                }) {
+                    return Ok(());
+                }
+                published.generation
+            };
+            let (body, meta, manifest) = machine.encode_cut(&data)?;
+            let write = Timer::start();
+            let (manifest, staged) = snapshots.store.stage(manifest, &body)?;
+            write.finish(Stage::SnapshotWrite, meta.last_log_id, 1);
+            // Install takes state then publication; no path holds publication and waits for state.
+            let mut inner = lock(&machine.inner)?;
+            let hold = Timer::start();
+            if inner.data.last_applied.is_some_and(|live| {
+                data.last_applied.is_none_or(|cut| {
+                    live.index > cut.index || (live.index == cut.index && live != cut)
+                })
+            }) {
+                return Err(StoreError::CorruptSnapshot(
+                    "install would replace newer applied state".into(),
+                ));
+            }
+            let publish = Timer::start();
+            let last = meta.last_log_id;
+            snapshots.publish(generation, meta, manifest, staged)?;
+            let old = std::mem::replace(&mut inner.data, data);
+            let hold = hold.stop();
+            drop(inner);
+            publish.finish(Stage::SnapshotPublish, last, 1);
+            hold.record(Stage::SnapshotLockHold, last, 1);
+            drop(old);
+            Ok(())
+        })
+        .await
+        .map_err(|err| snapshot_io(err, ErrorVerb::Write))
     }
 
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<ReliaRaftConfig>>, StorageError<u64>> {
-        let inner = lock(&self.inner)
-            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Read))?;
-        let record = inner
-            .snapshots
-            .load()
-            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Read))?;
-        let Some(record) = record else {
-            return Ok(None);
-        };
-        let (data, _) = decode_state_data_version(&record.body, record.manifest.schema_version)
-            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Read))?;
-        let meta = SnapshotMeta {
-            last_log_id: data.last_applied,
-            last_membership: data.last_membership.clone(),
-            snapshot_id: format!("snap-{}", record.manifest.last_log_index),
-        };
-        let body = postcard::to_allocvec(&data).map_err(|e| {
-            storage_io(
-                StoreError::Serialization(format!("snapshot encode: {e}")),
-                ErrorSubject::Snapshot(None),
-                ErrorVerb::Write,
-            )
-        })?;
-        Ok(Some(Snapshot {
-            meta,
-            snapshot: Box::new(Cursor::new(body)),
-        }))
+        let slot = self.snapshots.readers.clone().lock_owned().await;
+        let snapshots = self.snapshots.clone();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            snapshots.read()
+        })
+        .await
+        .map_err(|err| snapshot_io(StoreError::Io(std::io::Error::other(err)), ErrorVerb::Read))?
+        .map_err(|err| snapshot_io(err, ErrorVerb::Read))
     }
 }
 
 impl openraft::storage::RaftSnapshotBuilder<ReliaRaftConfig> for CoreStateMachine {
     async fn build_snapshot(&mut self) -> Result<Snapshot<ReliaRaftConfig>, StorageError<u64>> {
-        let inner = lock(&self.inner)
-            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Write))?;
-        let body = postcard::to_allocvec(&inner.data).map_err(|e| {
-            storage_io(
-                StoreError::Serialization(format!("snapshot encode: {e}")),
-                ErrorSubject::Snapshot(None),
-                ErrorVerb::Write,
-            )
-        })?;
-        let manifest = snapshot_manifest(inner.shard_id, &inner.data)
-            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Write))?;
-        inner
+        let requested = self
             .snapshots
-            .write(manifest, &body)
-            .map_err(|e| storage_io(e, ErrorSubject::Snapshot(None), ErrorVerb::Write))?;
-        let last_index = inner.data.last_applied.map(|l| l.index).unwrap_or(0);
-        let meta = SnapshotMeta {
-            last_log_id: inner.data.last_applied,
-            last_membership: inner.data.last_membership.clone(),
-            snapshot_id: format!("snap-{last_index}"),
-        };
-        Ok(Snapshot {
-            meta,
-            snapshot: Box::new(Cursor::new(body)),
+            .publication()
+            .map_err(|err| snapshot_io(err, ErrorVerb::Read))?
+            .generation;
+        self.snapshot_write(move |machine| {
+            let snapshots = &machine.snapshots;
+            let (generation, current) = {
+                let published = snapshots.publication()?;
+                (
+                    published.generation,
+                    published.current.as_ref().map(|(meta, _)| meta.last_log_id),
+                )
+            };
+            // A queued build can reuse a publication that completed after it was requested.
+            if generation != requested {
+                return snapshots.read()?.ok_or_else(snapshot_unavailable);
+            }
+            let data = if let Some((log, initial)) = &machine.replay {
+                if current == Some(machine.applied()?.0) {
+                    return snapshots.read()?.ok_or_else(snapshot_unavailable);
+                }
+                machine.reconstruct_cut(log, initial)?
+            } else {
+                let inner = lock(&machine.inner)?;
+                let hold = Timer::start();
+                let at = inner.data.last_applied;
+                if current == Some(at) {
+                    drop(inner);
+                    return snapshots.read()?.ok_or_else(snapshot_unavailable);
+                }
+                let capture = Timer::start();
+                let data = inner.data.clone();
+                let capture = capture.stop();
+                let hold = hold.stop();
+                drop(inner);
+                capture.record(Stage::SnapshotCapture, at, 1);
+                hold.record(Stage::SnapshotLockHold, at, 1);
+                data
+            };
+            let (body, meta, manifest) = machine.encode_cut(&data)?;
+            drop(data);
+            #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+            if matches!(machine.replay, Some((ReplayLog::Segmented(_), _))) {
+                check_fixture_snapshot_size(&manifest, &body)?;
+            }
+            let write = Timer::start();
+            let (manifest, staged) = snapshots.store.stage(manifest, &body)?;
+            write.finish(Stage::SnapshotWrite, meta.last_log_id, 1);
+            let publish = Timer::start();
+            snapshots.publish(generation, meta.clone(), manifest, staged)?;
+            publish.finish(Stage::SnapshotPublish, meta.last_log_id, 1);
+            Ok(Snapshot {
+                meta,
+                snapshot: Box::new(Cursor::new(body)),
+            })
         })
+        .await
+        .map_err(|err| snapshot_io(err, ErrorVerb::Write))
     }
 }
 
@@ -1443,6 +2095,7 @@ mod tests {
     use openraft::storage::RaftSnapshotBuilder;
     use relia_core::{Command, SymbolSpec, COMMAND_VERSION};
     use relia_types::{GroupId, Money, Price, Qty, ShardId, SymbolId, TenantId};
+    use std::future::Future;
 
     fn initial_state() -> State {
         let mut state = State::new(ShardId::new(0));
@@ -1504,6 +2157,411 @@ mod tests {
     fn normal(index: u64, term: u64, ts: u64, command: CommandEnvelope) -> Entry<ReliaRaftConfig> {
         let bytes = LogCommand::new(ts, term, command).encode().unwrap();
         entry(index, term, EntryPayload::Normal(bytes))
+    }
+
+    fn pause_publication(
+        sm: &CoreStateMachine,
+        result: Result<(), StoreError>,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (arrived, wait) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *sm.snapshots.before_publish.lock().unwrap() = Some(Box::new(move || {
+            arrived.send(()).unwrap();
+            resume
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            result
+        }));
+        (wait, release)
+    }
+
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    #[tokio::test]
+    async fn fixture_install_rejects_rewrites_of_applied_state_or_membership() {
+        use crate::{SegmentedLogStore, SegmentedMode};
+        let cut = log_id_from_parts(2, 4);
+        let baseline = CoreStateData {
+            last_applied: Some(cut),
+            last_membership: StoredMembership::new(
+                Some(cut),
+                openraft::Membership::new(vec![[1, 2].into()], None),
+            ),
+            state: initial_state(),
+        };
+        let mut equal_cut = baseline.clone();
+        equal_cut.state.next_order_id += 1;
+        let mut old = baseline.clone();
+        old.last_applied = Some(log_id_from_parts(1, 4));
+        old.last_membership = StoredMembership::default();
+        let mut rewritten_membership = baseline.clone();
+        rewritten_membership.last_applied = Some(log_id_from_parts(3, 4));
+        rewritten_membership.last_membership = StoredMembership::new(
+            Some(cut),
+            openraft::Membership::new(vec![[2, 3].into()], None),
+        );
+        for incoming in [equal_cut, old, rewritten_membership] {
+            let dir = tempfile::tempdir().unwrap();
+            let sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+            let log = SegmentedLogStore::open_fixture(dir.path(), 0, &sm, SegmentedMode::Piggyback)
+                .unwrap();
+            let mut sm = sm
+                .with_segmented_snapshot_replay(log.clone(), initial_state())
+                .unwrap();
+            sm.install_snapshot(
+                &snapshot_meta(&baseline),
+                Box::new(Cursor::new(encode_snapshot(&baseline).unwrap())),
+            )
+            .await
+            .unwrap();
+            let store = SnapshotStore::new(dir.path());
+            let before = store.load().unwrap();
+            assert!(sm
+                .install_snapshot(
+                    &snapshot_meta(&incoming),
+                    Box::new(Cursor::new(encode_snapshot(&incoming).unwrap()))
+                )
+                .await
+                .is_err());
+            assert_eq!(store.load().unwrap(), before);
+            assert_eq!(
+                sm.applied().unwrap(),
+                (Some(cut), baseline.last_membership.clone())
+            );
+            assert_eq!(*sm.snapshot_view(), baseline.state);
+            assert!(sm.snapshot_manifest().is_err());
+            log.shutdown_unclean().await.unwrap();
+            assert_eq!(
+                SegmentedLogStore::inspect_fixture(dir.path(), 0, Some(cut))
+                    .unwrap()
+                    .committed,
+                Some(cut)
+            );
+        }
+    }
+
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    #[tokio::test]
+    async fn fixture_install_survives_waiter_cancellation_before_rename() {
+        use crate::{SegmentedLogStore, SegmentedMode};
+        use openraft::storage::RaftLogStorage;
+        let dir = tempfile::tempdir().unwrap();
+        let sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+        let mut log =
+            SegmentedLogStore::open_fixture(dir.path(), 0, &sm, SegmentedMode::Strict).unwrap();
+        let mut sm = sm
+            .with_segmented_snapshot_replay(log.clone(), initial_state())
+            .unwrap();
+        let cut = log_id_from_parts(9, 4);
+        let data = CoreStateData {
+            last_applied: Some(cut),
+            last_membership: StoredMembership::default(),
+            state: initial_state(),
+        };
+        let (wait, release) = pause_publication(&sm, Ok(()));
+        let (mut installer, mut drained) = sm.fixture_raft_handle();
+        let task = tokio::spawn(async move {
+            installer
+                .install_snapshot(
+                    &snapshot_meta(&data),
+                    Box::new(Cursor::new(encode_snapshot(&data).unwrap())),
+                )
+                .await
+        });
+        wait.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!dir.path().join("snapshot.bin").exists());
+        assert!(log.get_log_state().await.is_err());
+        assert!(!drained.has_changed().unwrap());
+        release.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), drained.changed())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let snap = sm.build_snapshot().await.unwrap();
+        assert_eq!(snap.meta.last_log_id, Some(cut));
+        log.purge(cut).await.unwrap();
+        log.shutdown(Some(cut)).await.unwrap();
+        assert!(
+            SegmentedLogStore::inspect_fixture(dir.path(), 0, Some(cut))
+                .unwrap()
+                .clean
+        );
+    }
+
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    #[tokio::test]
+    async fn fixture_drain_includes_cancelled_builds_blocking_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+        let (mut raft, mut drained) = sm.fixture_raft_handle();
+        let mut builder = raft.get_snapshot_builder().await;
+        drop(raft);
+        let (arrived, wait) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *sm.snapshots.before_publish.lock().unwrap() = Some(Box::new(move || {
+            arrived.send(()).unwrap();
+            resume
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            panic!("injected detached snapshot panic");
+        }));
+        let task = tokio::spawn(async move { builder.build_snapshot().await });
+        wait.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!drained.has_changed().unwrap()); // Still open, despite cancelled async waiter.
+        release.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), drained.changed())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(sm.snapshot_manifest().is_err());
+        assert!(!dir.path().join("snapshot.bin").exists());
+    }
+
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    #[tokio::test]
+    async fn fixture_open_rejects_snapshot_changed_before_lock_or_mismatching_body() {
+        use crate::{SegmentedLogStore, SegmentedMode};
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+        let log =
+            SegmentedLogStore::open_fixture(dir.path(), 0, &sm, SegmentedMode::Strict).unwrap();
+        log.shutdown_unclean().await.unwrap();
+        let stale = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+        sm.apply([entry(0, 0, EntryPayload::Blank)]).await.unwrap();
+        sm.build_snapshot().await.unwrap();
+        assert!(matches!(
+            SegmentedLogStore::open_fixture(dir.path(), 0, &stale, SegmentedMode::Strict),
+            Err(StoreError::CorruptSnapshot(_))
+        ));
+
+        let store = SnapshotStore::new(dir.path());
+        let mut record = store.load().unwrap().unwrap();
+        record.manifest.last_log_index += 1;
+        store.write(record.manifest, &record.body).unwrap();
+        let loaded = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+        assert!(matches!(
+            SegmentedLogStore::open_fixture(dir.path(), 0, &loaded, SegmentedMode::Strict),
+            Err(StoreError::CorruptSnapshot(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn build_cuts_state_once_and_coalesces_a_queued_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+        sm.apply([entry(0, 0, EntryPayload::Blank)]).await.unwrap();
+        let old = sm.build_snapshot().await.unwrap();
+        let membership = openraft::Membership::new(vec![[1, 2, 3].into()], None);
+        sm.apply([entry(1, 1, EntryPayload::Membership(membership))])
+            .await
+            .unwrap();
+        let (wait, release) = pause_publication(&sm, Ok(()));
+        let mut builder = sm.clone();
+        let build = tokio::spawn(async move { builder.build_snapshot().await.unwrap() });
+        wait.await.unwrap();
+        sm.apply([entry(2, 2, EntryPayload::Blank)]).await.unwrap();
+        assert_eq!(sm.applied().unwrap().0, Some(log_id_from_parts(2, 2)));
+        let reading = sm.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(reading.meta, old.meta);
+        assert_eq!(reading.snapshot.into_inner(), old.snapshot.into_inner());
+
+        let mut other = sm.clone();
+        let mut queued = std::pin::pin!(other.build_snapshot());
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                queued.as_mut().poll(cx).is_pending()
+            ))
+            .await
+        );
+        release.send(()).unwrap();
+        let first = build.await.unwrap();
+        let second = queued.await.unwrap();
+        assert_eq!(first.meta, second.meta);
+        assert_eq!(first.meta.last_log_id, Some(log_id_from_parts(1, 1)));
+        assert_eq!(
+            first.meta.last_membership.voter_ids().collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(first.snapshot.into_inner(), second.snapshot.into_inner());
+        assert_eq!(sm.snapshot_manifest().unwrap().unwrap().last_log_index, 1);
+    }
+
+    #[tokio::test]
+    async fn purge_waits_for_install_and_fails_without_persisting_if_install_fails() {
+        use crate::{MetaStore, WalLogStore};
+        use openraft::storage::RaftLogStorage;
+
+        for fail in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+            let mut log = WalLogStore::open_for_core(dir.path(), 0, &sm).unwrap();
+            sm.apply([entry(0, 0, EntryPayload::Blank)]).await.unwrap();
+            let old = sm.build_snapshot().await.unwrap();
+            let id = LogId::new(openraft::CommittedLeaderId::new(2, 3), 10);
+            let data = CoreStateData {
+                last_applied: Some(id),
+                last_membership: StoredMembership::new(
+                    Some(id),
+                    openraft::Membership::new(vec![[1, 2, 3].into()], None),
+                ),
+                state: initial_state(),
+            };
+            let result = if fail {
+                Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into())
+            } else {
+                Ok(())
+            };
+            let (wait, release) = pause_publication(&sm, result);
+            let meta = snapshot_meta(&data);
+            let body = Box::new(Cursor::new(encode_snapshot(&data).unwrap()));
+            let mut installer = sm.clone();
+            let install =
+                tokio::spawn(async move { installer.install_snapshot(&meta, body).await });
+            wait.await.unwrap();
+            let mut purge = std::pin::pin!(log.purge(id));
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(
+                    purge.as_mut().poll(cx).is_pending()
+                ))
+                .await
+            );
+            let metadata = MetaStore::new(dir.path().join("wal.meta"));
+            assert_eq!(metadata.load().unwrap().last_purged(), None);
+            let file = SnapshotStore::new(dir.path());
+            assert_eq!(
+                file.load().unwrap().unwrap().body,
+                old.snapshot.into_inner()
+            );
+            release.send(()).unwrap();
+            assert_eq!(install.await.unwrap().is_err(), fail);
+            assert_eq!(purge.await.is_err(), fail);
+
+            let reopened = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+            let expected = if fail {
+                Some(log_id_from_parts(0, 0))
+            } else {
+                Some(id)
+            };
+            assert_eq!(reopened.applied().unwrap().0, expected);
+            assert_eq!(
+                metadata.load().unwrap().last_purged(),
+                (!fail).then_some((10, 2))
+            );
+            if !fail {
+                assert_eq!(reopened.applied().unwrap().1, data.last_membership);
+                let mut builder = sm.clone();
+                assert_eq!(
+                    builder.build_snapshot().await.unwrap().meta.last_log_id,
+                    Some(id)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_snapshot_and_restart_exclude_physically_present_uncommitted_command() {
+        use openraft::storage::{RaftLogStorage, RaftLogStorageExt, StorageHelper};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = CoreStateMachine::open(dir.path(), 0, initial_state(), None).unwrap();
+        let mut log = WalLogStore::open_for_core(dir.path(), 0, &sm).unwrap();
+        sm = sm.with_snapshot_replay(log.clone(), initial_state());
+        let membership = openraft::Membership::new(vec![[1, 2, 3].into()], None);
+        let base = entry(0, 0, EntryPayload::Membership(membership));
+        let command = |key| {
+            envelope(
+                Command::OpenAccount {
+                    currency: "USD".into(),
+                    leverage: 100,
+                    group_id: GroupId::new(1),
+                },
+                key,
+                None,
+            )
+        };
+        let v1 = normal(1, 1, 10, command("single"));
+        let mut v2 = entry(
+            2,
+            2,
+            EntryPayload::Normal(
+                LogBatch::new(vec![LogBatchItem {
+                    ts_micros: 11,
+                    command: command("batch"),
+                }])
+                .encode()
+                .unwrap(),
+            ),
+        );
+        v2.log_id = LogId::new(openraft::CommittedLeaderId::new(2, 3), 2);
+        let blank = entry(3, 3, EntryPayload::Blank);
+        let uncommitted = normal(4, 3, 12, command("never-applied"));
+        let commit = blank.log_id;
+        log.blocking_append([
+            base.clone(),
+            v1.clone(),
+            v2.clone(),
+            blank.clone(),
+            uncommitted,
+        ])
+        .await
+        .unwrap();
+        log.save_committed(Some(commit)).await.unwrap();
+        sm.apply([base.clone()]).await.unwrap();
+        let older = sm.build_snapshot().await.unwrap();
+        log.purge(base.log_id).await.unwrap();
+        let replay = log.pin_snapshot_tail(1, v2.log_id).unwrap();
+        sm.apply([v1, v2, blank]).await.unwrap();
+        let newer = sm.build_snapshot().await.unwrap();
+        let (last, membership) = sm.applied().unwrap();
+        let hash = sm.with_state(state_hash).unwrap().unwrap();
+        assert_eq!(newer.meta.last_log_id, Some(commit));
+        assert_eq!(newer.meta.last_membership, membership);
+        assert_eq!(
+            decode_state_data(newer.snapshot.get_ref())
+                .unwrap()
+                .state
+                .accounts
+                .len(),
+            2
+        );
+
+        for snapshot in [&older, &newer] {
+            let restart = tempfile::tempdir().unwrap();
+            for name in ["wal.log", "wal.meta"] {
+                std::fs::copy(dir.path().join(name), restart.path().join(name)).unwrap();
+            }
+            let body = snapshot.snapshot.get_ref();
+            let data = decode_state_data(body).unwrap();
+            SnapshotStore::new(restart.path())
+                .write(snapshot_manifest(0, &data).unwrap(), body)
+                .unwrap();
+            let mut recovered =
+                CoreStateMachine::open(restart.path(), 0, initial_state(), None).unwrap();
+            let mut log = WalLogStore::open_for_core(restart.path(), 0, &recovered).unwrap();
+            StorageHelper::new(&mut log, &mut recovered)
+                .get_initial_state()
+                .await
+                .unwrap();
+            assert_eq!(recovered.applied().unwrap(), (last, membership.clone()));
+            assert_eq!(recovered.with_state(state_hash).unwrap().unwrap(), hash);
+            assert_eq!(log.read_range(4, 5).unwrap().len(), 1);
+        }
+        log.purge(commit).await.unwrap();
+        assert_eq!(
+            replay.read().unwrap().len(),
+            2,
+            "purge must not invalidate the pinned inode"
+        );
     }
 
     #[tokio::test]

@@ -41,6 +41,33 @@ is in the MVP (ADR-007), not deferred.
 - Trace id returned in API errors (`request_id`).
 - Market-data path traced at sample rate (high volume).
 
+### Durable acknowledgment diagnostics
+
+Start a disposable release node with `RELIA_ACK_DIAGNOSTICS=1` and include `relia_ack=info`
+in `RUST_LOG`. Leave the flag unset for acceptance runs: disabled probes read no clock and
+emit nothing. These are sampled `ack_stage` events, not request logs or latency histograms.
+
+| Stages | What the interval covers |
+| --- | --- |
+| `queue_reserve`, `queue_wait` | Waiting for queue capacity, then time enqueued until admitted to a FIFO batch. |
+| `client_write`, `response_build` | Raft write including commit **and apply** (`items` = commands in batch); building the returned order/account view, not HTTP encoding. |
+| `storage_lock_wait`, `state_lock_wait` | Acquiring the store mutex on append, save-committed or purge, and the core-state adapter mutex. |
+| `wal_encode`, `wal_write`, `wal_sync` | Framing a WAL batch, preallocation/write, and its strict fsync. Log ID identifies the final entry. |
+| `committed_meta_persist`, `meta_slot_sync` | Persisting a changed committed pointer; nested slot fsync. Initial creation or legacy replacement is covered by the outer interval. |
+| `sm_apply`, `response_encode` | Applying a normal entry after acquiring the state lock, including the observer and nested postcard response encoding. |
+| `snapshot_lock_hold`, `snapshot_capture` | Time under the state lock for cutoff capture or install; reconstruction from snapshot and WAL outside the lock (or a nested clone if no replay source is configured). |
+| `snapshot_encode`, `snapshot_write`, `snapshot_publish`, `purge` | Body encoding and state hash; temp file write and sync; rename and directory sync; persisting purge boundary and rewriting WAL. |
+| `raft_connect`, `raft_append_rpc` | TCP setup and post-connect exchange for nonempty AppendEntries, excluding heartbeats. |
+| `quote_tick`, `audit_flush`, `export`, `metrics_scrape` | Quote refresh, audit flush, optional SQL spool export and metrics rendering. |
+
+Use `start_micros` and `elapsed_micros` for interval overlap **within a process**. Join events
+by `(log_term, log_leader, log_index)` where present, not by timestamps across hosts. Raft IDs
+are event fields, never metric labels. Each stage emits at most one ordinary and one slow
+(`>= 5000` microseconds) event per second per process. Ordinary foreground events with a log ID
+are eligible every 64th index. Samples can be missing for a matching ID. Use the timeline to
+investigate specific stalls; do not estimate quantiles from it or subtract stage p99s to infer
+quorum time. Compare probes-on and probes-off workload behavior before relying on attribution.
+
 ## 5. SLOs & alerts
 
 | SLO | Target | Alert |

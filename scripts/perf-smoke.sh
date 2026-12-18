@@ -6,6 +6,9 @@
 # (PERF_RUNNER=auto|docker|host) so cgroup v2 CPU and memory limits are enforced cleanly.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/benchmark-wal-dir.sh
+export TMPDIR="${TMPDIR:-/tmp}"
+check_benchmark_wal_dir "$TMPDIR"
 CPUS="${PERF_CPUS:-0,2}"
 MEM_MB="${PERF_MEM_MB:-4096}"
 RUNNER="${PERF_RUNNER:-auto}"
@@ -53,7 +56,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     --memory-swap="${MEM_MB}m" \
     --network=none \
     --user "$(id -u):$(id -g)" \
-    -e PERF_CPUS -e PERF_MEM_MB -e PERF_HARDWARE -e PERF_GIT_SHA -e PERF_RUNNER \
+    -e TMPDIR=/tmp -e PERF_CPUS -e PERF_MEM_MB -e PERF_HARDWARE -e PERF_GIT_SHA -e PERF_RUNNER \
     -v "$PWD/$BIN:/usr/local/bin/perf_suite:ro" \
     -v "$TMP_HOST:/tmp" \
     "$IMAGE" /usr/local/bin/perf_suite

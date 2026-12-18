@@ -1,13 +1,14 @@
 //! Durable engine snapshot with manifest, body checksum, and atomic replacement.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::StoreError;
-use crate::meta::atomic_write;
+use crate::meta::{stage_write, StagedWrite};
 
 /// Current snapshot file format version.
 pub const SNAPSHOT_VERSION: u16 = 1;
@@ -100,31 +101,46 @@ impl SnapshotStore {
     /// Write a new snapshot atomically and return its manifest with the body checksum filled.
     pub fn write(
         &self,
-        mut manifest: SnapshotManifest,
+        manifest: SnapshotManifest,
         body: &[u8],
     ) -> Result<SnapshotManifest, StoreError> {
+        let (manifest, staged) = self.stage(manifest, body)?;
+        staged.publish()?;
+        Ok(manifest)
+    }
+
+    pub(crate) fn stage(
+        &self,
+        mut manifest: SnapshotManifest,
+        body: &[u8],
+    ) -> Result<(SnapshotManifest, StagedWrite), StoreError> {
         if manifest.v != SNAPSHOT_VERSION {
             return Err(StoreError::UnsupportedVersion(manifest.v));
         }
         manifest.body_checksum = crc32c::crc32c(body);
-        let record = SnapshotRecord {
-            manifest: manifest.clone(),
-            body: body.to_vec(),
-        };
-        let bytes = postcard::to_allocvec(&record)
+        // Postcard encodes the tuple in the same field order as SnapshotRecord.
+        let bytes = postcard::to_allocvec(&(&manifest, body))
             .map_err(|e| StoreError::Serialization(format!("snapshot encode: {e}")))?;
-        atomic_write(&self.path, &bytes)?;
-        Ok(manifest)
+        Ok((manifest, stage_write(&self.path, &bytes)?))
     }
 
     /// Load the current snapshot; a missing file returns `None`.
     pub fn load(&self) -> Result<Option<SnapshotRecord>, StoreError> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        };
-        decode_snapshot_bytes(&bytes).map(Some)
+        self.open_current()?.map(Self::read_record).transpose()
+    }
+
+    pub(crate) fn open_current(&self) -> Result<Option<File>, StoreError> {
+        match File::open(&self.path) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub(crate) fn read_record(mut file: File) -> Result<SnapshotRecord, StoreError> {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        decode_snapshot_bytes(&bytes)
     }
 
     /// Whether a snapshot file exists.
@@ -136,6 +152,7 @@ impl SnapshotStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn manifest(index: u64) -> SnapshotManifest {
         let mut m = SnapshotManifest::new(
@@ -168,6 +185,45 @@ mod tests {
         let loaded = store.load().unwrap().unwrap();
         assert_eq!(loaded.manifest.last_applied_seq, 11);
         assert_eq!(loaded.body, b"state-11");
+    }
+
+    #[test]
+    fn snapshot_process_interruption_keeps_only_complete_generations() {
+        const CHILD_DIR: &str = "RELIA_TEST_SNAPSHOT_INTERRUPT_DIR";
+        const CHILD_STEP: &str = "RELIA_TEST_SNAPSHOT_INTERRUPT_STEP";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let store = SnapshotStore::new(dir);
+            let (_, staged) = store.stage(manifest(11), b"state-11").unwrap();
+            match std::env::var(CHILD_STEP).unwrap().as_str() {
+                "staged" => std::mem::forget(staged),
+                "renamed" => {
+                    fs::rename(
+                        store.path().with_file_name(".snapshot.bin.tmp"),
+                        store.path(),
+                    )
+                    .unwrap();
+                    std::mem::forget(staged);
+                }
+                "published" => staged.publish().unwrap(),
+                step => panic!("unknown interruption step: {step}"),
+            }
+            std::process::exit(71);
+        }
+
+        for (step, expected) in [("staged", 10), ("renamed", 11), ("published", 11)] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = SnapshotStore::new(dir.path());
+            store.write(manifest(10), b"state-10").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "snapshot::tests::snapshot_process_interruption_keeps_only_complete_generations"])
+                .env(CHILD_DIR, dir.path())
+                .env(CHILD_STEP, step)
+                .output().unwrap();
+            assert_eq!(output.status.code(), Some(71), "{output:?}");
+            let reopened = store.load().unwrap().unwrap();
+            assert_eq!(reopened.manifest.last_log_index, expected);
+            assert_eq!(reopened.body, format!("state-{expected}").into_bytes());
+        }
     }
 
     #[test]

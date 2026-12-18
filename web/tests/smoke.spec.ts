@@ -143,6 +143,36 @@ test("disconnected banner appears and polling reconnects without reload", async 
   await expect(page.getByRole("status").filter({ hasText: "Connection lost. Reconnecting." })).toHaveCount(0);
 });
 
+test("lost placement reply retries the committed order without a second fill", async ({ page }) => {
+  await signIn(page);
+  const receipts: Array<{ key: string | undefined; orderId: number; dealId: number }> = [];
+  await page.route("**/v1/orders", async (route) => {
+    const response = await route.fetch({ maxRetries: 0 });
+    expect(response.status()).toBe(200);
+    const { order } = await response.json();
+    expect(order.state).toBe("filled");
+    receipts.push({ key: route.request().headers()["idempotency-key"], orderId: order.order_id, dealId: order.deal_id });
+    if (receipts.length === 1) await route.abort("connectionreset");
+    else await route.fulfill({ response });
+  });
+  await page.getByLabel("Quantity").fill("0.01");
+  const buy = page.getByRole("button", { name: "Buy 0.01 EURUSD" });
+  await buy.click();
+  await expect(page.locator(".ticket-message")).toHaveText("Connection lost. Reconnecting.");
+  await expect(buy).toBeEnabled();
+  await buy.click();
+  await expect(page.locator(".ticket-message")).toContainText("Order filled: 0.01 EURUSD");
+  expect(receipts).toHaveLength(2);
+  expect(receipts[0].key).toBeTruthy();
+  expect(receipts[0].dealId).toBeGreaterThan(0);
+  expect(receipts[1]).toEqual(receipts[0]);
+  await page.getByRole("button", { name: "Close EURUSD position" }).click();
+  const dialog = page.getByRole("dialog", { name: "Close EURUSD?" });
+  await expect(dialog).toContainText("Market close of 0.01 lots.");
+  await dialog.getByRole("button", { name: "Close position" }).click();
+  await expect(page.getByText("No open positions.")).toBeVisible();
+});
+
 test("768 and 1024 layouts have no horizontal overflow", async ({ page }) => {
   for (const width of [768, 1024]) {
     await page.setViewportSize({ width, height: 900 });

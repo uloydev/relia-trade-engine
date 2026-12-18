@@ -7,6 +7,7 @@ use std::io::Cursor;
 use std::ops::RangeBounds;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use openraft::storage::{
     LogFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
@@ -18,10 +19,12 @@ use openraft::{
 use relia_types::Seq;
 use serde::{Deserialize, Serialize};
 
+use crate::core_state::{covers_snapshot, CoreStateMachine, DurableSnapshot};
+use crate::diagnostics::{Stage, Timer};
 use crate::error::StoreError;
 use crate::meta::{MetaStore, PersistedMeta};
 use crate::snapshot::{SnapshotManifest, SnapshotStore};
-use crate::wal::{RecordType, Wal, WalEntry};
+use crate::wal::{RecordType, SnapshotTail, Wal, WalEntry};
 
 /// Single-voter node id used to reconstruct `LogId` values from the WAL frame.
 pub const SINGLE_VOTER_NODE_ID: u64 = 1;
@@ -73,11 +76,11 @@ fn durable_log_id(index: u64, term: u64, node_id: Option<u64>) -> LogId<u64> {
     )
 }
 
-fn wal_log_id(entry: &WalEntry) -> LogId<u64> {
+pub(crate) fn wal_log_id(entry: &WalEntry) -> LogId<u64> {
     durable_log_id(entry.seq.get(), entry.term, entry.leader_node_id)
 }
 
-fn entry_to_wal(entry: Entry<ReliaRaftConfig>) -> Result<WalEntry, StoreError> {
+pub(crate) fn entry_to_wal(entry: Entry<ReliaRaftConfig>) -> Result<WalEntry, StoreError> {
     let seq = Seq::new(entry.log_id.index);
     let term = entry.log_id.leader_id.term;
     let (kind, payload) = match entry.payload {
@@ -95,7 +98,7 @@ fn entry_to_wal(entry: Entry<ReliaRaftConfig>) -> Result<WalEntry, StoreError> {
     Ok(frame)
 }
 
-fn wal_to_entry(entry: WalEntry) -> Result<Entry<ReliaRaftConfig>, StoreError> {
+pub(crate) fn wal_to_entry(entry: WalEntry) -> Result<Entry<ReliaRaftConfig>, StoreError> {
     let log_id = wal_log_id(&entry);
     let payload = match entry.record_type {
         RecordType::Command => EntryPayload::Normal(entry.payload),
@@ -118,9 +121,9 @@ struct LogInner {
     save_committed_calls: u64,
 }
 
-fn persist_meta(inner: &mut LogInner) -> Result<(), StoreError> {
+fn persist_meta(inner: &mut LogInner, committed: Option<LogId<u64>>) -> Result<(), StoreError> {
     let meta = inner.meta.clone();
-    inner.meta_store.store(&meta)?;
+    inner.meta_store.store_with_context(&meta, committed)?;
     inner.meta_writes = inner.meta_writes.saturating_add(1);
     Ok(())
 }
@@ -130,15 +133,45 @@ fn persist_meta(inner: &mut LogInner) -> Result<(), StoreError> {
 pub struct WalLogStore {
     inner: Arc<Mutex<LogInner>>,
     shard_id: u32,
+    snapshot_fence: Option<tokio::sync::watch::Receiver<DurableSnapshot>>,
 }
 
 impl WalLogStore {
     /// Open or create the log store under `dir` for `shard_id`.
     pub fn open(dir: impl AsRef<Path>, shard_id: u32) -> Result<Self, StoreError> {
         let dir = dir.as_ref();
+        Self::open_inner(dir, shard_id, None)
+    }
+
+    /// Open the production WAL only after checking the recovered core snapshot against its purge boundary.
+    pub fn open_for_core(
+        dir: impl AsRef<Path>,
+        shard_id: u32,
+        machine: &CoreStateMachine,
+    ) -> Result<Self, StoreError> {
+        Self::open_inner(dir.as_ref(), shard_id, Some(machine.durable_snapshot()))
+    }
+
+    fn open_inner(
+        dir: &Path,
+        shard_id: u32,
+        snapshot_fence: Option<tokio::sync::watch::Receiver<DurableSnapshot>>,
+    ) -> Result<Self, StoreError> {
         std::fs::create_dir_all(dir)?;
         let meta_store = MetaStore::new(dir.join("wal.meta"));
         let meta = meta_store.load()?;
+        if let Some(fence) = &snapshot_fence {
+            let durable = (*fence.borrow())
+                .map_err(|_| StoreError::CorruptSnapshot("snapshot publication failed".into()))?;
+            if let Some((index, term)) = meta.last_purged() {
+                let purged = durable_log_id(index, term, meta.last_purged_node);
+                if !covers_snapshot(durable, purged) {
+                    return Err(StoreError::CorruptSnapshot(format!(
+                        "snapshot does not cover persisted purge boundary {purged}"
+                    )));
+                }
+            }
+        }
         let mut wal = Wal::open(dir.join("wal.log"), shard_id)?;
         if let Some((index, _)) = meta.last_purged() {
             wal.purge_upto(Seq::new(index))?;
@@ -152,7 +185,33 @@ impl WalLogStore {
                 save_committed_calls: 0,
             })),
             shard_id,
+            snapshot_fence,
         })
+    }
+
+    pub(crate) fn pin_snapshot_tail(
+        &self,
+        first: u64,
+        last: LogId<u64>,
+    ) -> Result<SnapshotTail, StoreError> {
+        let inner = lock(&self.inner)?;
+        let committed = inner
+            .meta
+            .committed()
+            .map(|(index, term)| durable_log_id(index, term, inner.meta.committed_node));
+        if !covers_snapshot(committed, last) {
+            return Err(StoreError::CorruptLog(format!(
+                "snapshot cutoff {last} is not durably committed"
+            )));
+        }
+        inner.wal.pin_snapshot_tail(first, last)
+    }
+
+    async fn wait_for_snapshot(&mut self, log_id: LogId<u64>) -> Result<(), StoreError> {
+        let Some(fence) = self.snapshot_fence.as_mut() else {
+            return Ok(());
+        };
+        covering_snapshot(fence, log_id).await.map(|_| ())
     }
 
     /// Shard id of this log.
@@ -201,6 +260,23 @@ impl WalLogStore {
     pub fn save_committed_call_count(&self) -> Result<u64, StoreError> {
         Ok(lock(&self.inner)?.save_committed_calls)
     }
+}
+
+// Follower purge can arrive before the install worker publishes its snapshot.
+pub(crate) async fn covering_snapshot(
+    fence: &mut tokio::sync::watch::Receiver<DurableSnapshot>,
+    log_id: LogId<u64>,
+) -> Result<LogId<u64>, StoreError> {
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        fence.wait_for(|cut| cut.is_err() || cut.is_ok_and(|id| covers_snapshot(id, log_id))),
+    )
+    .await;
+    result
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|cut| (*cut).ok().flatten())
+        .ok_or_else(|| StoreError::CorruptSnapshot(format!("no durable snapshot covers {log_id}")))
 }
 
 impl RaftLogReader<ReliaRaftConfig> for WalLogStore {
@@ -259,7 +335,8 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
         inner
             .meta
             .set_vote(vote.leader_id.term, vote.leader_id.node_id, vote.committed);
-        persist_meta(&mut inner).map_err(|e| storage_io(e, ErrorSubject::Vote, ErrorVerb::Write))
+        persist_meta(&mut inner, None)
+            .map_err(|e| storage_io(e, ErrorSubject::Vote, ErrorVerb::Write))
     }
 
     async fn read_vote(&mut self) -> Result<Option<Vote<u64>>, StorageError<u64>> {
@@ -275,8 +352,10 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
         &mut self,
         committed: Option<LogId<u64>>,
     ) -> Result<(), StorageError<u64>> {
+        let wait = Timer::start();
         let mut inner =
             lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))?;
+        wait.finish(Stage::StorageLockWait, committed, 1);
         inner.save_committed_calls = inner.save_committed_calls.saturating_add(1);
         let old = inner
             .meta
@@ -299,7 +378,9 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
                 inner.meta.committed_node = None;
             }
         }
-        persist_meta(&mut inner).map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))
+        let _persist = Timer::scope(Stage::CommittedMetaPersist, committed, 1);
+        persist_meta(&mut inner, committed)
+            .map_err(|e| storage_io(e, ErrorSubject::Store, ErrorVerb::Write))
     }
 
     async fn read_committed(&mut self) -> Result<Option<LogId<u64>>, StorageError<u64>> {
@@ -331,8 +412,14 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
             }
         }
         let result = {
+            let wait = Timer::start();
             let mut inner = lock(&self.inner)
                 .map_err(|e| storage_io(e, ErrorSubject::Logs, ErrorVerb::Write))?;
+            wait.finish(
+                Stage::StorageLockWait,
+                wal_entries.last().map(wal_log_id),
+                wal_entries.len(),
+            );
             inner.wal.append_batch(&wal_entries)
         };
         match result {
@@ -358,8 +445,14 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
     }
 
     async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
+        self.wait_for_snapshot(log_id)
+            .await
+            .map_err(|err| storage_io(err, ErrorSubject::Log(log_id), ErrorVerb::Delete))?;
+        let wait = Timer::start();
         let mut inner =
             lock(&self.inner).map_err(|e| storage_io(e, ErrorSubject::Logs, ErrorVerb::Delete))?;
+        wait.finish(Stage::StorageLockWait, Some(log_id), 1);
+        let _purge = Timer::scope(Stage::Purge, Some(log_id), 1);
         let previous = inner
             .meta
             .last_purged()
@@ -375,7 +468,7 @@ impl RaftLogStorage<ReliaRaftConfig> for WalLogStore {
                 .set_last_purged(log_id.index, log_id.leader_id.term);
             let node = log_id.leader_id.node_id;
             inner.meta.last_purged_node = (node != SINGLE_VOTER_NODE_ID).then_some(node);
-            if let Err(err) = persist_meta(&mut inner) {
+            if let Err(err) = persist_meta(&mut inner, None) {
                 inner.meta = old;
                 return Err(storage_io(err, ErrorSubject::Store, ErrorVerb::Write));
             }
@@ -689,9 +782,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let purged = durable_log_id(4, 2, Some(3));
-        let tail = durable_log_id(5, 3, Some(2));
+        let committed = durable_log_id(5, 3, Some(2));
+        let uncommitted = durable_log_id(6, 4, Some(3));
         let mut wal = Wal::open(path.join("wal.log"), 0).unwrap();
-        for log_id in [purged, tail] {
+        for log_id in [purged, committed, uncommitted] {
             wal.append(
                 entry_to_wal(Entry {
                     log_id,
@@ -712,11 +806,11 @@ mod tests {
         let mut store = WalLogStore::open(path, 0).unwrap();
         let state = store.get_log_state().await.unwrap();
         assert_eq!(state.last_purged_log_id, Some(purged));
-        assert_eq!(state.last_log_id, Some(tail));
-        assert_eq!(store.read_committed().await.unwrap(), Some(tail));
+        assert_eq!(state.last_log_id, Some(uncommitted));
+        assert_eq!(store.read_committed().await.unwrap(), Some(committed));
         let remaining = store.try_get_log_entries(..).await.unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].log_id, tail);
+        let ids: Vec<_> = remaining.iter().map(|entry| entry.log_id).collect();
+        assert_eq!(ids, [committed, uncommitted]);
     }
 
     #[tokio::test]

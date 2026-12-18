@@ -342,3 +342,41 @@ The harness reports JSON suites (`orders_apply`, `valuation`, `replay`,
 p50/p99/p999/max values. Public runners use the absolute smoke ceiling only. The 10% p99
 regression gate applies when `bench/baselines/<suite>.json` exists; baselines are updated only
 from a recorded run on pinned hardware listed in `bench/HARDWARE.md`. See `bench/README.md`.
+
+### Offline native HTTP attribution (one voter)
+
+Use the probes-off baseline for latency comparisons. For a separate diagnostic, the
+existing node `fresh-trace` feature and `RELIA_FRESH_TRACE_FILE` capture up to 160,000
+events in one process, flushing on graceful shutdown. Overflow or a crash gives no complete
+footer. Preserve the orchestrator's run manifest, binary hashes, single-voter membership,
+pins, client job, and trace path together: order IDs can repeat across restored fixtures.
+Use login/read-only setup, no warmup orders. After the node and sender have stopped:
+
+```sh
+python3 -B scripts/analyze-native-trace.py --server "$STAGE/server.jsonl" \
+  --client "$STAGE/client" --out "$STAGE/trace-analysis"
+python3 -B scripts/test-native-trace.py -v
+```
+
+`client` holds the native `real-local` sender's `summary.json` and `slot-ledger.jsonl`.
+The analyzer verifies the server and ledger digests against the same completed stage's
+`run.json` and the ledger digest against the sender's summary.
+`spans.csv` joins each validated fresh placement by its returned order ID and the server's
+non-replay reply, then by request, command and full Raft LogId. Never join by time, row
+position, or log index alone. Replays are reconciled separately; existing per-request
+probes do not cover PATCH, DELETE or GET. An exact commit record is required; do not assign
+some later committed high-water mark to the request. One voter has no remote ACK. The
+WAL sync and committed-pointer persistence for the log are distinct from the unprobed
+Raft decision itself. Ingress starts at edge middleware, not NIC receipt; response ends
+at object availability, not socket flush. State-machine apply includes entry decode,
+ordered commands, observers, and response encoding (no per-command timer in a batch).
+
+`report.json` lists stage p50/p99 and contributions from the actual rows at or above
+each nearest-rank p99 (server, submit-to-body, scheduled-to-body). `excl_*_us` columns
+partition each request's full edge span. Nested sync is not charged twice. Concurrent
+peer spans share one `concurrent_unknown` interval; gaps remain named, not treated as
+disk, consensus, or network. Whole batch waits belong in each waiter's latency, not in
+a sum across requests estimating disk work. Client dispatch and exterior residual are
+outside the server sum. Every complete row must reconcile exactly at server clock
+resolution (1 us). Missing, duplicate, or inconsistent evidence exits nonzero and
+withholds run percentiles; known missing boundaries on joined requests remain in CSV.

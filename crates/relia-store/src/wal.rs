@@ -8,15 +8,17 @@
 //! Tag bit 15 means the payload starts with an eight-byte little-endian Raft leader id.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
 
 use relia_types::Seq;
 use serde::{Deserialize, Serialize};
 
+use crate::diagnostics::{Stage, Timer};
 use crate::error::StoreError;
 use crate::meta::{atomic_write, pwrite_all, sync_dir};
+use crate::raft::wal_log_id;
 
 const WAL_PREALLOC_BYTES: u64 = 1024 * 1024;
 const LEADER_ID_FLAG: u16 = 1 << 15;
@@ -34,6 +36,7 @@ pub const FRAME_HEADER_LEN: usize = 22;
 pub const FRAME_TRAILER_LEN: usize = 4;
 /// Upper bound that protects recovery from a corrupt length field.
 pub const MAX_FRAME_PAYLOAD: u32 = 64 * 1024 * 1024;
+const MAX_SNAPSHOT_TAIL_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Log record kind stored in the WAL frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -111,6 +114,29 @@ pub struct Wal {
     preallocated_end: u64,
     encode_buf: Vec<u8>,
     torn_tail_recovered: bool,
+}
+
+pub(crate) struct SnapshotTail {
+    file: File,
+    offset: u64,
+    len: usize,
+    shard_id: u32,
+}
+
+impl SnapshotTail {
+    pub(crate) fn read(mut self) -> Result<Vec<WalEntry>, StoreError> {
+        let mut bytes = encode_header(self.shard_id as u16);
+        bytes.resize(WAL_HEADER_LEN + self.len, 0);
+        self.file.seek(SeekFrom::Start(self.offset))?;
+        self.file.read_exact(&mut bytes[WAL_HEADER_LEN..])?;
+        let decoded = decode_wal_bytes(&bytes, self.shard_id)?;
+        if decoded.torn_tail {
+            return Err(StoreError::CorruptLog(
+                "torn snapshot replay interval".into(),
+            ));
+        }
+        Ok(decoded.entries)
+    }
 }
 
 impl Wal {
@@ -215,6 +241,37 @@ impl Wal {
         }
     }
 
+    pub(crate) fn pin_snapshot_tail(
+        &self,
+        first: u64,
+        last: openraft::LogId<u64>,
+    ) -> Result<SnapshotTail, StoreError> {
+        let start = self.entries.partition_point(|e| e.seq.get() < first);
+        let end = self.entries.partition_point(|e| e.seq.get() <= last.index);
+        if start >= end
+            || self.entries[start].seq.get() != first
+            || wal_log_id(&self.entries[end - 1]) != last
+        {
+            return Err(StoreError::CorruptLog(
+                "snapshot replay interval is missing".into(),
+            ));
+        }
+        let offset = self.offsets[start];
+        let len = self.offsets.get(end).copied().unwrap_or(self.next_offset) - offset;
+        if len > MAX_SNAPSHOT_TAIL_BYTES {
+            return Err(StoreError::CorruptLog(format!(
+                "snapshot replay interval exceeds {MAX_SNAPSHOT_TAIL_BYTES} bytes"
+            )));
+        }
+        // A purge renames the WAL; this descriptor keeps its old inode readable.
+        Ok(SnapshotTail {
+            file: File::open(&self.path)?,
+            offset,
+            len: len as usize,
+            shard_id: self.shard_id,
+        })
+    }
+
     /// Read entries in `[start, end)`.
     pub fn read_range(&self, start: u64, end: u64) -> Vec<WalEntry> {
         if start >= end {
@@ -268,6 +325,7 @@ impl Wal {
             expected = Some(seq + 1);
         }
 
+        let encode = Timer::start();
         let total_bytes: usize = entries
             .iter()
             .map(|entry| FRAME_HEADER_LEN + entry.encoded_payload_len() + FRAME_TRAILER_LEN)
@@ -286,15 +344,41 @@ impl Wal {
             encode_frame_into(entry, &mut encoded)?;
             cursor += (encoded.len() - before) as u64;
         }
+        let encode = encode.stop();
+        let write = Timer::start();
         self.ensure_preallocated(cursor)?;
         pwrite_all(&self.file, base_offset, &encoded)?;
+        let write = write.stop();
+        let sync = Timer::start();
         self.file.sync_all()?;
+        let sync = sync.stop();
         self.entries.reserve(entries.len());
         self.offsets.reserve(entries.len());
         self.entries.extend_from_slice(entries);
         self.offsets.extend(new_offsets);
         self.next_offset = cursor;
         self.encode_buf = encoded;
+        let id = entries.last().map(wal_log_id);
+        #[cfg(feature = "fresh-trace")]
+        if crate::diagnostics::fresh::active() {
+            use crate::diagnostics::fresh::{endpoints, log_key, record, Event};
+            if let (Some(encode), Some(write), Some(sync)) =
+                (endpoints(encode), endpoints(write), endpoints(sync))
+            {
+                for entry in entries {
+                    record(Event::Wal {
+                        log: log_key(wal_log_id(entry)),
+                        entries: entries.len(),
+                        encode,
+                        write,
+                        sync,
+                    });
+                }
+            }
+        }
+        encode.record(Stage::WalEncode, id, entries.len());
+        write.record(Stage::WalWrite, id, entries.len());
+        sync.record(Stage::WalSync, id, entries.len());
         Ok(())
     }
 

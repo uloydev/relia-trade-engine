@@ -1,5 +1,16 @@
 //! Node service: single-voter openraft runtime with the API backend.
 
+#[cfg(test)]
+mod execution_bench;
+#[cfg(all(test, feature = "segmented-fixture", target_os = "linux"))]
+mod fixture_lifecycle;
+mod node_log;
+#[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+use crate::network::recovery::{serve_fixture_raft_rpc, wait_for_recovery_fence};
+use node_log::NodeLogStore;
+#[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+use relia_store::{SegmentedLogStore, SegmentedMode};
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::SocketAddr;
@@ -10,7 +21,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use openraft::error::{ClientWriteError, RaftError};
-use openraft::{BasicNode, Raft};
+use openraft::{BasicNode, LogId, Raft};
 use relia_api::{
     AccountView, ApiError, Backend, BarView, ChallengeRulesRequest, ChallengeView,
     ClosePositionRequest, DealerQueueView, DepositRequest, ExposureView, LoginRequest,
@@ -22,6 +33,9 @@ use relia_core::{
     OrderState, OrderType, RuleCode, Side, State, SymbolSpec, TimeInForce, COMMAND_VERSION,
     STALE_AFTER_MICROS,
 };
+#[cfg(feature = "fresh-trace")]
+use relia_store::diagnostics::fresh::{self, Event as TraceEvent};
+use relia_store::diagnostics::{Stage, Timer};
 use relia_store::{
     ApplyObserver, CoreStateMachine, LogBatch, LogBatchItem, LogCommand, ReliaRaftConfig,
     WalLogStore, SINGLE_VOTER_NODE_ID,
@@ -43,6 +57,44 @@ use crate::seed::{
     demo_initial_deposit, demo_shard, demo_symbols, hex_string, quote_bases, synthetic_quote,
     DemoSeed, QuoteBase,
 };
+
+/// Explicit opt-in selector for disposable segmented fixtures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixtureWalMode {
+    Strict,
+    Piggyback,
+}
+
+fn selected_fixture_mode() -> Result<Option<FixtureWalMode>, NodeError> {
+    let Some(value) = std::env::var_os("RELIA_FIXTURE_WAL") else {
+        return Ok(None);
+    };
+    let mode = match value.to_str() {
+        Some("segmented-strict") => FixtureWalMode::Strict,
+        Some("segmented-piggyback") => FixtureWalMode::Piggyback,
+        _ => {
+            return Err(NodeError::RaftConfig(
+                "unknown RELIA_FIXTURE_WAL; unset it for the legacy store".into(),
+            ))
+        }
+    };
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    {
+        Ok(Some(mode))
+    }
+    #[cfg(not(all(feature = "segmented-fixture", target_os = "linux")))]
+    {
+        let _ = mode;
+        Err(NodeError::RaftConfig(
+            "segmented fixture WAL requires a Linux segmented-fixture build".into(),
+        ))
+    }
+}
+
+/// Resolve the fixture selector without touching the filesystem.
+pub fn fixture_wal_requested() -> Result<bool, NodeError> {
+    Ok(selected_fixture_mode()?.is_some())
+}
 
 /// Node configuration.
 #[derive(Debug, Clone)]
@@ -101,15 +153,54 @@ const WRITER_QUEUE_CAPACITY: usize = 1024;
 const WRITER_MAX_BATCH_COMMANDS: usize = 64;
 const WRITER_MAX_BATCH_BYTES: usize = 256 * 1024;
 
+type WriteReply = (CommandResponse, LogId<u64>);
+
 struct WriteRequest {
     envelope: CommandEnvelope,
     ts_micros: u64,
-    response: oneshot::Sender<Result<CommandResponse, ApiError>>,
+    response: oneshot::Sender<Result<WriteReply, ApiError>>,
 }
 
 enum WriterMessage {
     Command(Box<WriteRequest>),
     Group(Vec<WriteRequest>),
+}
+
+struct QueuedMessage {
+    message: WriterMessage,
+    queued: Timer,
+}
+
+#[cfg(feature = "fresh-trace")]
+fn place_trace_command(envelope: &CommandEnvelope) -> Option<u64> {
+    if fresh::active() && matches!(envelope.payload, Command::PlaceOrderV2 { .. }) {
+        envelope.command_id.strip_prefix("cmd-")?.parse().ok()
+    } else {
+        None
+    }
+}
+
+impl QueuedMessage {
+    fn admit(self, batch: &mut Vec<WriteRequest>, batch_bytes: &mut usize) -> Option<Self> {
+        let previous_len = batch.len();
+        if let Some(message) = push_writer_message(batch, batch_bytes, self.message) {
+            return Some(Self {
+                message,
+                queued: self.queued,
+            });
+        }
+        let wait = self.queued.stop();
+        #[cfg(feature = "fresh-trace")]
+        if let Some(span) = fresh::endpoints(wait) {
+            for req in &batch[previous_len..] {
+                if let Some(command) = place_trace_command(&req.envelope) {
+                    fresh::record(TraceEvent::Queue { command, span });
+                }
+            }
+        }
+        wait.record(Stage::QueueWait, None, batch.len() - previous_len);
+        None
+    }
 }
 
 fn envelope_byte_hint(envelope: &CommandEnvelope) -> usize {
@@ -164,7 +255,7 @@ fn push_writer_message(
 async fn flush_writer_batch(
     batch: Vec<WriteRequest>,
     raft: &Raft<ReliaRaftConfig>,
-    log_store: &WalLogStore,
+    log_store: &NodeLogStore,
     metrics: &NodeMetrics,
 ) {
     let batch_len = batch.len();
@@ -216,23 +307,26 @@ async fn flush_writer_batch(
             return;
         }
     };
-    let written =
-        match tokio::time::timeout(Duration::from_secs(5), raft.client_write(payload)).await {
-            Ok(written) => written,
-            Err(_) => {
-                for sender in senders {
-                    let _ = sender.send(Err(ApiError::from_code(ErrorCode::Timeout)));
-                }
-                return;
-            }
-        };
+    let timer = Timer::start();
+    let written = tokio::time::timeout(Duration::from_secs(5), raft.client_write(payload)).await;
+    let log_id = match &written {
+        Ok(Ok(response)) => Some(response.log_id),
+        _ => None,
+    };
+    timer.finish(Stage::ClientWrite, log_id, batch_len);
+    let Ok(written) = written else {
+        for sender in senders {
+            let _ = sender.send(Err(ApiError::from_code(ErrorCode::Timeout)));
+        }
+        return;
+    };
     match written {
         Ok(written) => {
             if is_batch {
                 match postcard::from_bytes::<Vec<CommandResponse>>(&written.data) {
                     Ok(responses) if responses.len() == senders.len() => {
                         for (sender, response) in senders.into_iter().zip(responses) {
-                            let _ = sender.send(Ok(response));
+                            let _ = sender.send(Ok((response, written.log_id)));
                         }
                     }
                     Ok(responses) => {
@@ -266,7 +360,7 @@ async fn flush_writer_batch(
                     )
                 });
                 if let Some(sender) = senders.into_iter().next() {
-                    let _ = sender.send(result);
+                    let _ = sender.send(result.map(|response| (response, written.log_id)));
                 }
             }
         }
@@ -283,31 +377,38 @@ async fn flush_writer_batch(
 }
 
 async fn writer_loop(
-    mut receiver: mpsc::Receiver<WriterMessage>,
+    mut receiver: mpsc::Receiver<QueuedMessage>,
     raft: Raft<ReliaRaftConfig>,
-    log_store: WalLogStore,
+    log_store: NodeLogStore,
     metrics: Arc<NodeMetrics>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
-    let mut pending: Option<WriterMessage> = None;
+    let mut pending: Option<QueuedMessage> = None;
     loop {
         let first = match pending.take() {
             Some(message) => message,
-            None => match receiver.recv().await {
-                Some(message) => message,
-                None => break,
+            None if *stop.borrow() => match receiver.try_recv() {
+                Ok(message) => message,
+                Err(_) => break,
+            },
+            None => tokio::select! {
+                biased;
+                message = receiver.recv() => match message {
+                    Some(message) => message,
+                    None => break,
+                },
+                _ = stop.changed() => continue,
             },
         };
         let mut batch = Vec::new();
         let mut batch_bytes = 0usize;
-        if let Some(deferred) = push_writer_message(&mut batch, &mut batch_bytes, first) {
+        if let Some(deferred) = first.admit(&mut batch, &mut batch_bytes) {
             pending = Some(deferred);
         }
         loop {
             match receiver.try_recv() {
                 Ok(message) => {
-                    if let Some(deferred) =
-                        push_writer_message(&mut batch, &mut batch_bytes, message)
-                    {
+                    if let Some(deferred) = message.admit(&mut batch, &mut batch_bytes) {
                         pending = Some(deferred);
                         break;
                     }
@@ -331,8 +432,12 @@ pub struct NodeService {
     seed: DemoSeed,
     account_id: AccountId,
     raft: Raft<ReliaRaftConfig>,
-    log_store: WalLogStore,
+    log_store: NodeLogStore,
     state_machine: CoreStateMachine,
+    fixture_drained: Option<tokio::sync::watch::Receiver<()>>,
+    storage_failure: Option<tokio::sync::watch::Receiver<Option<String>>>,
+    writer_stop: tokio::sync::watch::Sender<bool>,
+    writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     sessions: Mutex<HashMap<String, StoredSession>>,
     metrics: Arc<NodeMetrics>,
     clock: Arc<dyn Clock + Send + Sync>,
@@ -340,7 +445,7 @@ pub struct NodeService {
     session_ttl_micros: u64,
     command_counter: AtomicU64,
     write_guard: tokio::sync::Mutex<()>,
-    writer_tx: mpsc::Sender<WriterMessage>,
+    writer_tx: mpsc::Sender<QueuedMessage>,
     last_quote_tick_micros: AtomicU64,
     snapshot_every_entries: u64,
     compaction_keep_entries: u64,
@@ -359,6 +464,8 @@ pub struct NodeService {
     raft_addr: Option<SocketAddr>,
     raft_server_shutdown: Mutex<Option<oneshot::Sender<()>>>,
     raft_server_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    snapshot_delay_for_test: AtomicU64,
 }
 
 impl fmt::Debug for NodeService {
@@ -562,6 +669,26 @@ impl NodeService {
         seed: DemoSeed,
         clock: Arc<dyn Clock + Send + Sync>,
     ) -> Result<Arc<Self>, NodeError> {
+        check_node_wal(&config.data_dir)?;
+        #[cfg(feature = "fresh-trace")]
+        if let Some(path) = std::env::var_os("RELIA_FRESH_TRACE_FILE") {
+            let bind: SocketAddr = std::env::var("RELIA_BIND")
+                .unwrap_or_else(|_| "127.0.0.1:8080".into())
+                .parse()
+                .map_err(|_| {
+                    NodeError::RaftConfig("fresh trace requires a loopback bind".into())
+                })?;
+            if !bind.ip().is_loopback()
+                || config.raft_listen_addr.is_some()
+                || !config.raft_peers.is_empty()
+                || config.raft_initial_members.len() > 1
+            {
+                return Err(NodeError::RaftConfig(
+                    "fresh trace requires an isolated loopback single voter".into(),
+                ));
+            }
+            fresh::start(Path::new(&path))?;
+        }
         if config.node_id == 0
             || (config.raft_initial_members.len() > 1 && config.raft_listen_addr.is_none())
         {
@@ -580,24 +707,68 @@ impl NodeService {
                 )));
             }
         }
+        let fixture_mode = selected_fixture_mode()?;
         std::fs::create_dir_all(&config.data_dir)?;
         let shard = demo_shard();
-        let log_store = WalLogStore::open(&config.data_dir, shard.get())?;
-        if log_store.is_legacy_wal()? {
-            return Err(NodeError::LegacyWal(format!(
-                "delete {} and restart to create an openraft-compatible log",
-                config.data_dir.display()
-            )));
-        }
-
         let mut initial_state = State::new(shard);
         for spec in demo_symbols() {
             initial_state.add_symbol(spec);
         }
         let metrics = Arc::new(NodeMetrics::default());
         let observer: Arc<dyn ApplyObserver> = metrics.clone();
-        let state_machine =
-            CoreStateMachine::open(&config.data_dir, shard.get(), initial_state, Some(observer))?;
+        let state_machine = CoreStateMachine::open(
+            &config.data_dir,
+            shard.get(),
+            initial_state.clone(),
+            Some(observer),
+        )?;
+        let (log_store, state_machine, raft_machine, fixture_drained) = match fixture_mode {
+            None => {
+                let logs =
+                    WalLogStore::open_for_core(&config.data_dir, shard.get(), &state_machine)?;
+                if logs.is_legacy_wal()? {
+                    return Err(NodeError::LegacyWal(format!(
+                        "delete {} and restart to create an openraft-compatible log",
+                        config.data_dir.display()
+                    )));
+                }
+                let replay = state_machine.with_snapshot_replay(logs.clone(), initial_state);
+                let raft_machine = replay.clone();
+                (NodeLogStore::Legacy(logs), replay, raft_machine, None)
+            }
+            Some(mode) => {
+                #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+                {
+                    let mode = match mode {
+                        FixtureWalMode::Strict => SegmentedMode::Strict,
+                        FixtureWalMode::Piggyback => SegmentedMode::Piggyback,
+                    };
+                    let logs = SegmentedLogStore::open_fixture(
+                        &config.data_dir,
+                        shard.get(),
+                        &state_machine,
+                        mode,
+                    )?;
+                    let replay = state_machine
+                        .with_segmented_snapshot_replay(logs.clone(), initial_state)?;
+                    let (raft_machine, drained) = replay.fixture_raft_handle();
+                    (
+                        NodeLogStore::Segmented(logs),
+                        replay,
+                        raft_machine,
+                        Some(drained),
+                    )
+                }
+                #[cfg(not(all(feature = "segmented-fixture", target_os = "linux")))]
+                {
+                    let _ = mode;
+                    return Err(NodeError::RaftConfig(
+                        "segmented fixture WAL requires a Linux segmented-fixture build".into(),
+                    ));
+                }
+            }
+        };
+        let storage_failure = log_store.failure_watch();
 
         let node_id = config.node_id;
         let raft_config = openraft::Config {
@@ -621,7 +792,7 @@ impl NodeService {
             Arc::new(raft_config),
             network,
             log_store.clone(),
-            state_machine.clone(),
+            raft_machine,
         )
         .await
         .map_err(|e| NodeError::Raft(e.to_string()))?;
@@ -635,11 +806,32 @@ impl NodeService {
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
             raft_server_shutdown = Some(shutdown_tx);
             let server_raft = raft.clone();
-            raft_server_task = Some(tokio::spawn(serve_raft_rpc(
-                listener,
-                server_raft,
-                shutdown_rx,
-            )));
+            #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+            let server_task = if fixture_mode.is_some() {
+                if listener
+                    .local_addr()
+                    .is_ok_and(|addr| addr.ip().is_loopback())
+                {
+                    let server_logs = log_store.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) =
+                            serve_fixture_raft_rpc(listener, server_raft, server_logs, shutdown_rx)
+                                .await
+                        {
+                            tracing::error!(error = %err, "fixture Raft RPC server stopped");
+                        }
+                    })
+                } else {
+                    return Err(NodeError::RaftConfig(
+                        "fixture Raft listener must be loopback".into(),
+                    ));
+                }
+            } else {
+                tokio::spawn(serve_raft_rpc(listener, server_raft, shutdown_rx))
+            };
+            #[cfg(not(all(feature = "segmented-fixture", target_os = "linux")))]
+            let server_task = tokio::spawn(serve_raft_rpc(listener, server_raft, shutdown_rx));
+            raft_server_task = Some(server_task);
         }
 
         let initial_members = if config.raft_initial_members.is_empty() {
@@ -675,7 +867,32 @@ impl NodeService {
                 .await
                 .map_err(|e| NodeError::Raft(e.to_string()))?;
         }
-        if is_initial_member {
+        if fixture_mode.is_some() {
+            #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+            {
+                let fence = wait_for_recovery_fence(
+                    &raft,
+                    &log_store,
+                    &config.raft_peers,
+                    Duration::from_secs(10),
+                )
+                .await
+                .map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::TimedOut {
+                        NodeError::StartupTimeout(10)
+                    } else {
+                        NodeError::Raft(format!("recovery fence: {err}"))
+                    }
+                })?;
+                tracing::info!(log_id = ?fence, "fixture quorum recovery fence applied");
+            }
+            #[cfg(not(all(feature = "segmented-fixture", target_os = "linux")))]
+            {
+                return Err(NodeError::RaftConfig(
+                    "segmented fixture WAL requires a Linux segmented-fixture build".into(),
+                ));
+            }
+        } else if is_initial_member {
             wait_for_leader(&raft).await?;
         }
 
@@ -727,7 +944,11 @@ impl NodeService {
         let command_counter = snapshot.last_seq.get().saturating_add(1).max(1);
         let open_now_micros = clock.now_micros().as_micros();
         let compliance = Arc::new(ComplianceStore::open(
-            config.data_dir.join("compliance"),
+            config.data_dir.join(if fixture_mode.is_some() {
+                "fixture-compliance"
+            } else {
+                "compliance"
+            }),
             config.audit_retention_days,
         )?);
         let subject_id = demo_subject_id(seed.tenant_id, account_id);
@@ -739,11 +960,13 @@ impl NodeService {
         let exporter = ProjectionExporter::open(config.data_dir.join("export"))?;
         let export_checkpoint_seq = Arc::new(AtomicU64::new(exporter.checkpoint().last_seq));
         let (writer_tx, writer_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
-        tokio::spawn(writer_loop(
+        let (writer_stop, writer_stop_rx) = tokio::sync::watch::channel(false);
+        let writer_task = tokio::spawn(writer_loop(
             writer_rx,
             raft.clone(),
             log_store.clone(),
             metrics.clone(),
+            writer_stop_rx,
         ));
         let service = Arc::new(Self {
             seed,
@@ -751,6 +974,10 @@ impl NodeService {
             raft,
             log_store,
             state_machine,
+            fixture_drained,
+            storage_failure,
+            writer_stop,
+            writer_task: Mutex::new(Some(writer_task)),
             sessions: Mutex::new(HashMap::new()),
             metrics,
             clock,
@@ -777,6 +1004,8 @@ impl NodeService {
             raft_addr,
             raft_server_shutdown: Mutex::new(raft_server_shutdown),
             raft_server_task: Mutex::new(raft_server_task),
+            #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+            snapshot_delay_for_test: AtomicU64::new(0),
         });
         service.sync_committed_audit().await?;
         Ok(service)
@@ -787,7 +1016,44 @@ impl NodeService {
         self.state_machine.snapshot_view()
     }
 
+    fn storage_error(&self) -> Option<String> {
+        self.storage_failure
+            .as_ref()
+            .and_then(|rx| rx.borrow().clone())
+    }
+
+    fn ensure_healthy(&self) -> Result<(), ApiError> {
+        if let Some(err) = self.storage_error() {
+            return Err(ApiError::new(
+                ErrorCode::Unavailable,
+                format!("WAL unavailable: {err}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A future storage failure signal for the process supervisor, when supported.
+    pub fn failure_signal(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        self.storage_failure.clone()
+    }
+
+    #[doc(hidden)]
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    pub fn inject_storage_failure_for_test(&self, message: &str) {
+        if let Some(logs) = self.log_store.segmented() {
+            logs.inject_failure_for_test(message);
+        }
+    }
+
+    #[doc(hidden)]
+    #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+    pub fn set_snapshot_delay_for_test(&self, millis: u64) {
+        self.snapshot_delay_for_test
+            .store(millis, Ordering::Relaxed);
+    }
+
     fn with_state<R>(&self, f: impl FnOnce(&State) -> Result<R, ApiError>) -> Result<R, ApiError> {
+        self.ensure_healthy()?;
         self.state_machine
             .with_state(f)
             .map_err(|e| ApiError::new(ErrorCode::Internal, format!("state unavailable: {e}")))?
@@ -854,6 +1120,37 @@ impl NodeService {
 
     /// Stop serving Raft RPCs and shut down the local Raft core.
     pub async fn shutdown(&self) {
+        let _ = self.shutdown_inner(true).await;
+    }
+
+    /// Stop everything, drain successful writes, and persist the clean fixture cut.
+    pub async fn shutdown_checked(&self) -> Result<(), NodeError> {
+        self.shutdown_inner(true).await
+    }
+
+    /// Fail-stop shutdown: never publish a clean marker.
+    pub async fn shutdown_unclean(&self) {
+        let _ = self.shutdown_inner(false).await;
+    }
+
+    async fn shutdown_inner(&self, clean: bool) -> Result<(), NodeError> {
+        let _ = self.writer_stop.send(true);
+        let writer = self
+            .writer_task
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(handle) = writer {
+            match tokio::time::timeout(Duration::from_secs(10), handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) if clean => {
+                    return Err(NodeError::Raft(format!("writer task failed: {err}")));
+                }
+                Ok(Err(_)) => {}
+                Err(_) if clean => return Err(NodeError::StartupTimeout(10)),
+                Err(_) => {}
+            }
+        }
         if let Ok(mut guard) = self.raft_server_shutdown.lock() {
             if let Some(tx) = guard.take() {
                 let _ = tx.send(());
@@ -868,11 +1165,45 @@ impl NodeService {
             handle.abort();
             let _ = handle.await;
         }
-        let _ = self.raft.shutdown().await;
+        let raft_stopped = self.raft.shutdown().await;
+        if clean && raft_stopped.is_err() {
+            return Err(NodeError::Raft("raft shutdown failed".into()));
+        }
+        if let Some(mut drained) = self.fixture_drained.clone() {
+            let waited = tokio::time::timeout(Duration::from_secs(10), async {
+                while drained.changed().await.is_ok() {}
+            })
+            .await;
+            if clean && waited.is_err() {
+                return Err(NodeError::StartupTimeout(10));
+            }
+        }
+        #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+        if let Some(logs) = self.log_store.segmented() {
+            if clean {
+                let applied = self.state_machine.applied()?.0;
+                logs.shutdown(applied).await?;
+            } else {
+                let _ = logs.shutdown_unclean().await;
+            }
+        }
+        #[cfg(feature = "fresh-trace")]
+        if let Err(err) = fresh::finish() {
+            tracing::error!(error = %err, "fresh trace incomplete");
+        }
+        Ok(())
     }
 
     /// Trigger a state-machine snapshot, wait for it to land, purge old logs, and update metrics.
     pub async fn trigger_snapshot(&self) -> Result<(), ApiError> {
+        self.ensure_healthy()?;
+        #[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+        {
+            let delay = self.snapshot_delay_for_test.load(Ordering::Relaxed);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+        }
         let applied_before = self
             .state_machine
             .applied()
@@ -923,6 +1254,7 @@ impl NodeService {
     }
 
     async fn purge_compacted(&self) -> Result<(), ApiError> {
+        self.ensure_healthy()?;
         let metrics = self.raft.metrics();
         let Some(snapshot) = metrics.borrow().snapshot else {
             return Ok(());
@@ -958,6 +1290,7 @@ impl NodeService {
         kind: AuditAction,
         account_id: Option<AccountId>,
     ) -> Result<(), ApiError> {
+        self.ensure_healthy()?;
         let ts = self.clock.now_micros();
         let store = self.compliance.clone();
         let subject = account_id.map(|_| self.subject_id.clone());
@@ -975,6 +1308,9 @@ impl NodeService {
 
     /// Reconcile the local audit cursor from committed, snapshot-retained deals.
     pub async fn sync_committed_audit(&self) -> Result<(), NodeError> {
+        if let Some(err) = self.storage_error() {
+            return Err(NodeError::Raft(format!("WAL unavailable: {err}")));
+        }
         let store = self.compliance.clone();
         let drain = self.audit_drain.clone();
         let machine = self.state_machine.clone();
@@ -1021,6 +1357,7 @@ impl NodeService {
 
     /// Publish committed projections. Call from a blocking thread, not the trade path.
     pub fn export_projections(&self, sink: &mut dyn SqlSink) -> Result<(usize, u64), ApiError> {
+        self.ensure_healthy()?;
         let state = self.state_snapshot();
         let mut exporter = lock_mutex(&self.exporter)?;
         let ops = exporter.export(&state, sink).map_err(|err| {
@@ -1034,6 +1371,7 @@ impl NodeService {
 
     /// Trigger a snapshot when entry-count or time thresholds are due.
     pub async fn maybe_snapshot(&self) -> Result<bool, ApiError> {
+        self.ensure_healthy()?;
         let applied = self
             .state_machine
             .applied()
@@ -1070,6 +1408,7 @@ impl NodeService {
 
     /// Force or lazily refresh synthetic quotes.
     pub async fn tick_quotes(&self, force: bool) -> Result<(), ApiError> {
+        self.ensure_healthy()?;
         if self.leader() != Some(self.node_id) {
             return if force {
                 Err(ApiError::from_code(ErrorCode::NotLeader))
@@ -1088,6 +1427,7 @@ impl NodeService {
     }
 
     async fn tick_locked(&self, now_micros: u64) -> Result<(), ApiError> {
+        let _scope = Timer::scope(Stage::QuoteTick, None, 1);
         let symbols: Vec<(SymbolId, u64)> = self.with_state(|state| {
             Ok(state
                 .symbols
@@ -1124,13 +1464,26 @@ impl NodeService {
             );
             commands.push((envelope, now_micros));
         }
+        let symbol_count = commands.len();
+        tracing::debug!(
+            quote_ts_micros = now_micros,
+            symbols = symbol_count,
+            "quote tick enqueue"
+        );
         let responses = self.submit_commands(commands).await?;
-        for response in responses {
+        let mut applied = 0usize;
+        for (response, _) in responses {
             if let Some(code) = response.code {
                 return Err(ApiError::from_code(code));
             }
             self.metrics.quote_ticks.fetch_add(1, Ordering::Relaxed);
+            applied += 1;
         }
+        tracing::debug!(
+            quote_ts_micros = now_micros,
+            symbols = applied,
+            "quote tick applied"
+        );
         Ok(())
     }
 
@@ -1155,25 +1508,45 @@ impl NodeService {
         }
     }
 
+    async fn reserve_writer(
+        &self,
+        count: usize,
+    ) -> Result<mpsc::Permit<'_, QueuedMessage>, ApiError> {
+        self.ensure_healthy()?;
+        let _scope = Timer::scope(Stage::QueueReserve, None, count);
+        self.writer_tx
+            .reserve()
+            .await
+            .map_err(|_| ApiError::from_code(ErrorCode::Unavailable))
+    }
+
     async fn submit_command(
         &self,
         envelope: &CommandEnvelope,
         ts_micros: u64,
-    ) -> Result<CommandResponse, ApiError> {
+    ) -> Result<WriteReply, ApiError> {
         let (response_tx, response_rx) = oneshot::channel();
-        let permit = self
-            .writer_tx
-            .reserve()
-            .await
-            .map_err(|_| ApiError::from_code(ErrorCode::Unavailable))?;
+        #[cfg(feature = "fresh-trace")]
+        let reserve = place_trace_command(envelope).map(|command| (command, Timer::start()));
+        let permit = self.reserve_writer(1).await?;
+        #[cfg(feature = "fresh-trace")]
+        if let Some((command, timer)) = reserve {
+            if let Some(span) = fresh::endpoints(timer.stop()) {
+                fresh::record(TraceEvent::Reserve { command, span });
+            }
+        }
         self.metrics
             .command_queue_depth
             .fetch_add(1, Ordering::Relaxed);
-        permit.send(WriterMessage::Command(Box::new(WriteRequest {
+        let message = WriterMessage::Command(Box::new(WriteRequest {
             envelope: envelope.clone(),
             ts_micros,
             response: response_tx,
-        })));
+        }));
+        permit.send(QueuedMessage {
+            message,
+            queued: Timer::start(),
+        });
         response_rx
             .await
             .map_err(|_| ApiError::from_code(ErrorCode::Unavailable))?
@@ -1182,7 +1555,7 @@ impl NodeService {
     async fn submit_commands(
         &self,
         commands: Vec<(CommandEnvelope, u64)>,
-    ) -> Result<Vec<CommandResponse>, ApiError> {
+    ) -> Result<Vec<WriteReply>, ApiError> {
         if commands.is_empty() {
             return Ok(Vec::new());
         }
@@ -1202,15 +1575,14 @@ impl NodeService {
             });
             receivers.push(response_rx);
         }
-        let permit = self
-            .writer_tx
-            .reserve()
-            .await
-            .map_err(|_| ApiError::from_code(ErrorCode::Unavailable))?;
+        let permit = self.reserve_writer(count).await?;
         self.metrics
             .command_queue_depth
             .fetch_add(count as u64, Ordering::Relaxed);
-        permit.send(WriterMessage::Group(requests));
+        permit.send(QueuedMessage {
+            message: WriterMessage::Group(requests),
+            queued: Timer::start(),
+        });
         let mut results = Vec::with_capacity(count);
         for receiver in receivers {
             results.push(
@@ -1707,6 +2079,21 @@ fn outcome_order_result(
 
 #[async_trait]
 impl Backend for NodeService {
+    #[cfg(feature = "fresh-trace")]
+    fn tracing_fresh_orders(&self) -> bool {
+        fresh::active()
+    }
+    #[cfg(feature = "fresh-trace")]
+    fn record_order_http(&self, request: u64, marks: [std::time::Instant; 4]) {
+        let [arrival, parsed, created, available] = marks.map(fresh::micros);
+        fresh::record(TraceEvent::Http {
+            request,
+            arrival,
+            parsed,
+            created,
+            available,
+        });
+    }
     async fn login(&self, request: &LoginRequest) -> Result<LoginResponse, ApiError> {
         let now = self.clock.now_micros().as_micros();
         if request.email.trim() != self.seed.email || request.password != self.seed.password {
@@ -1969,7 +2356,10 @@ impl Backend for NodeService {
             },
             now,
         );
-        let response = self.submit_command(&envelope, now).await?;
+        let (response, log_id) = self.submit_command(&envelope, now).await?;
+        #[cfg(feature = "fresh-trace")]
+        let build = Timer::start();
+        let _scope = Timer::scope(Stage::ResponseBuild, Some(log_id), 1);
         if let Some(code) = response.code {
             return Err(ApiError::from_code(code));
         }
@@ -1977,7 +2367,24 @@ impl Backend for NodeService {
             .order_id
             .ok_or_else(|| ApiError::from_code(ErrorCode::Internal))?;
         let response_account = response.account_id.unwrap_or(account_id);
-        self.with_state(|state| outcome_order_result(state, response_account, order_id.get()))
+        let result =
+            self.with_state(|state| outcome_order_result(state, response_account, order_id.get()));
+        #[cfg(feature = "fresh-trace")]
+        if let (Ok(request), Some(command), Some(span)) = (
+            relia_api::ORDER_TRACE_ID.try_with(|id| *id),
+            place_trace_command(&envelope),
+            fresh::endpoints(build.stop()),
+        ) {
+            fresh::record(TraceEvent::Reply {
+                request,
+                command,
+                order: order_id.get(),
+                log: fresh::log_key(log_id),
+                replay: response.idempotent_replay,
+                span,
+            });
+        }
+        result
     }
 
     async fn modify_order(
@@ -2037,7 +2444,8 @@ impl Backend for NodeService {
             },
             now,
         );
-        let response = self.submit_command(&envelope, now).await?;
+        let (response, log_id) = self.submit_command(&envelope, now).await?;
+        let _scope = Timer::scope(Stage::ResponseBuild, Some(log_id), 1);
         if let Some(code) = response.code {
             return Err(ApiError::from_code(code));
         }
@@ -2073,7 +2481,8 @@ impl Backend for NodeService {
             Command::CancelOrder { order_id },
             now,
         );
-        let response = self.submit_command(&envelope, now).await?;
+        let (response, log_id) = self.submit_command(&envelope, now).await?;
+        let _scope = Timer::scope(Stage::ResponseBuild, Some(log_id), 1);
         if let Some(code) = response.code {
             return Err(ApiError::from_code(code));
         }
@@ -2118,7 +2527,8 @@ impl Backend for NodeService {
             Command::ClosePosition { symbol_id, qty },
             now,
         );
-        let response = self.submit_command(&envelope, now).await?;
+        let (response, log_id) = self.submit_command(&envelope, now).await?;
+        let _scope = Timer::scope(Stage::ResponseBuild, Some(log_id), 1);
         if let Some(code) = response.code {
             return Err(ApiError::from_code(code));
         }
@@ -2159,7 +2569,7 @@ impl Backend for NodeService {
             },
             now,
         );
-        let response = self.submit_command(&envelope, now).await?;
+        let (response, _) = self.submit_command(&envelope, now).await?;
         if let Some(code) = response.code {
             return Err(ApiError::from_code(code));
         }
@@ -2202,7 +2612,7 @@ impl Backend for NodeService {
             },
             now,
         );
-        let response = self.submit_command(&envelope, now).await?;
+        let (response, _) = self.submit_command(&envelope, now).await?;
         if let Some(code) = response.code {
             return Err(ApiError::from_code(code));
         }
@@ -2242,7 +2652,7 @@ impl Backend for NodeService {
             Command::StartChallenge { rules },
             now,
         );
-        let response = self.submit_command(&envelope, now).await?;
+        let (response, _) = self.submit_command(&envelope, now).await?;
         if let Some(code) = response.code {
             return Err(ApiError::from_code(code));
         }
@@ -2314,7 +2724,7 @@ impl Backend for NodeService {
             Command::ResetChallenge { challenge_id },
             now,
         );
-        let response = self.submit_command(&envelope, now).await?;
+        let (response, _) = self.submit_command(&envelope, now).await?;
         if let Some(code) = response.code {
             return Err(ApiError::from_code(code));
         }
@@ -2436,6 +2846,7 @@ impl Backend for NodeService {
     }
 
     async fn metrics(&self) -> String {
+        let _scope = Timer::scope(Stage::MetricsScrape, None, 1);
         self.with_state(|state| {
             refresh_gauges(&self.metrics, state);
             Ok(())
@@ -2508,6 +2919,9 @@ impl Backend for NodeService {
     }
 
     async fn ready(&self) -> bool {
+        if self.storage_error().is_some() {
+            return false;
+        }
         let metrics = self.raft.metrics();
         let current = metrics.borrow();
         current.running_state.is_ok()
@@ -2546,6 +2960,60 @@ impl Backend for NodeService {
 /// WAL path for startup logs.
 pub fn wal_path(data_dir: &Path) -> PathBuf {
     data_dir.join("wal.log")
+}
+
+/// Check mode before opening the legacy store, creating a seed, or exporting audit data.
+/// Keep quote ticks independent from snapshot serialization and purge work.
+pub fn spawn_quote_ticker(service: Arc<NodeService>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // Poll faster than the one-second quote interval so scheduler jitter cannot skip a tick.
+        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if service.leader() == Some(service.node_id()) {
+                if let Err(err) = service.tick_quotes(false).await {
+                    tracing::warn!(error = %err.message, "quote tick failed");
+                }
+            }
+        }
+    })
+}
+
+/// Snapshot and purge maintenance run separately so slow snapshots cannot starve quotes.
+pub fn spawn_snapshot_worker(service: Arc<NodeService>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(1000));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if let Err(err) = service.maybe_snapshot().await {
+                tracing::warn!(error = %err.message, "periodic snapshot failed");
+            }
+        }
+    })
+}
+
+pub fn check_node_wal(data_dir: &Path) -> Result<(), NodeError> {
+    if fixture_wal_requested()? {
+        return match std::fs::metadata(wal_path(data_dir)) {
+            Ok(meta) if meta.is_dir() => Ok(()),
+            Ok(_) => Err(NodeError::RaftConfig(
+                "segmented fixture WAL cannot mix a regular wal.log".into(),
+            )),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        };
+    }
+    // --audit-export bypasses the legacy WAL opener's file-vs-directory fence.
+    match std::fs::metadata(wal_path(data_dir)) {
+        Ok(meta) if meta.is_dir() => Err(NodeError::RaftConfig(
+            "segmented fixture directory cannot be opened or exported as legacy".into(),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[allow(dead_code)]

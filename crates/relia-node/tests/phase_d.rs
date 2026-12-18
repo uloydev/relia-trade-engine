@@ -64,6 +64,21 @@ async fn login(service: &NodeService) -> Session {
     service.authenticate(&response.token).await.unwrap()
 }
 
+fn market_buy() -> PlaceOrderRequest {
+    PlaceOrderRequest {
+        symbol: "EURUSD".into(),
+        side: "buy".into(),
+        qty: "0.10".into(),
+        order_type: "market".into(),
+        limit_price: None,
+        stop_price: None,
+        time_in_force: None,
+        expires_at_micros: None,
+        sl: None,
+        tp: None,
+    }
+}
+
 fn metric_value(metrics: &str, name: &str) -> u64 {
     metrics
         .lines()
@@ -355,22 +370,7 @@ async fn sql_projection_export_is_idempotent_checkpointed_and_lagged() {
         .await
         .unwrap();
     service
-        .place_order(
-            &session,
-            PlaceOrderRequest {
-                symbol: "EURUSD".into(),
-                side: "buy".into(),
-                qty: "0.10".into(),
-                order_type: "market".into(),
-                limit_price: None,
-                stop_price: None,
-                time_in_force: None,
-                expires_at_micros: None,
-                sl: None,
-                tp: None,
-            },
-            "export-order",
-        )
+        .place_order(&session, market_buy(), "export-order")
         .await
         .unwrap();
     for _ in 0..2 {
@@ -531,9 +531,18 @@ async fn failover_drill() {
         .await
     );
 
-    // Kill the leader; remaining voters elect a new leader quickly and keep committed state.
+    let ack = leader
+        .place_order(&session, market_buy(), "ha-ack")
+        .await
+        .unwrap();
+    let acknowledged = leader.state_snapshot();
+    // This request can lose its reply even if a quorum has its log entry.
     let started = Instant::now();
-    leader.shutdown().await;
+    let (racing, ()) = tokio::join!(
+        biased;
+        tokio::time::timeout(Duration::from_secs(1), leader.place_order(&session, market_buy(), "ha-racing")),
+        leader.shutdown(),
+    );
     drop(leader);
     let leader_idx_old = leader_idx;
     let survivors: Vec<usize> = (0..3).filter(|idx| *idx != leader_idx_old).collect();
@@ -555,6 +564,41 @@ async fn failover_drill() {
         .expect("new leader elected");
     let new_leader = nodes[new_leader_idx].clone();
     let new_session = login(&new_leader).await;
+    let recovered = new_leader.state_snapshot();
+    assert!(recovered.ledger.starts_with(&acknowledged.ledger));
+    for (id, order) in &acknowledged.orders {
+        assert_eq!(recovered.orders.get(id), Some(order));
+    }
+    let retried = new_leader
+        .place_order(&new_session, market_buy(), "ha-ack")
+        .await
+        .unwrap();
+    assert_eq!(retried.order, ack.order);
+    let reconciled = new_leader
+        .place_order(&new_session, market_buy(), "ha-racing")
+        .await
+        .unwrap();
+    if let Ok(Ok(prior)) = racing {
+        assert_eq!(prior.order, reconciled.order);
+    }
+    let once = new_leader.state_snapshot();
+    assert_eq!(once.orders.len(), 2);
+    assert_eq!(once.deals.len(), 2);
+    assert_ne!(retried.order.order_id, reconciled.order.order_id);
+    let twice = new_leader
+        .place_order(&new_session, market_buy(), "ha-racing")
+        .await
+        .unwrap();
+    assert_eq!(twice, reconciled);
+    let after_retry = new_leader.state_snapshot();
+    assert_eq!(after_retry.accounts, once.accounts);
+    assert_eq!(after_retry.ledger, once.ledger);
+    assert_eq!(after_retry.deals, once.deals);
+    assert_eq!(after_retry.orders, once.orders);
+    let expected_balance = once.accounts[&account_id]
+        .balance
+        .checked_add(relia_types::Money::parse("10.00", 2).unwrap())
+        .unwrap();
     new_leader
         .deposit(
             &new_session,
@@ -579,7 +623,7 @@ async fn failover_drill() {
                     .state_snapshot()
                     .accounts
                     .get(&account_id)
-                    .map(|account| account.balance.to_string() == "100020.00")
+                    .map(|account| account.balance == expected_balance)
                     .unwrap_or(false)
             })
         })
@@ -604,12 +648,9 @@ async fn failover_drill() {
         .unwrap();
     assert!(
         wait_until(Duration::from_secs(8), || async {
-            restarted
-                .state_snapshot()
-                .accounts
-                .get(&account_id)
-                .map(|account| account.balance.to_string() == "100020.00")
-                .unwrap_or(false)
+            restarted.applied_index() == new_leader.applied_index()
+                && state_hash(&restarted.state_snapshot())
+                    == state_hash(&new_leader.state_snapshot())
         })
         .await
     );
@@ -641,7 +682,8 @@ async fn failover_drill() {
     new_leader.change_membership(members4).await.unwrap();
     assert!(
         wait_until(Duration::from_secs(10), || async {
-            state_hash(&node4.state_snapshot()) == state_hash(&new_leader.state_snapshot())
+            node4.applied_index() == new_leader.applied_index()
+                && state_hash(&node4.state_snapshot()) == state_hash(&new_leader.state_snapshot())
                 && !node4.state_snapshot().accounts.is_empty()
         })
         .await

@@ -9,6 +9,10 @@ description = "Relia node binary: wires store, core, and API"
 [lints]
 workspace = true
 
+[features]
+fresh-trace = ["relia-api/fresh-trace", "relia-store/fresh-trace"]
+segmented-fixture = ["relia-store/segmented-fixture"]
+
 [dependencies]
 relia-types = { version = "0.1.0", path = "../relia-types" }
 relia-core = { version = "0.1.0", path = "../relia-core" }
@@ -34,3 +38,6 @@ tempfile = "3"
 relia-testkit = { version = "0.1.0", path = "../relia-testkit" }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1", features = ["fs"] }

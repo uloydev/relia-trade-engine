@@ -14,6 +14,12 @@ use crate::model::{
 /// Everything the HTTP adapter needs from the node.
 #[async_trait]
 pub trait Backend: Send + Sync + 'static {
+    #[cfg(feature = "fresh-trace")]
+    fn tracing_fresh_orders(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "fresh-trace")]
+    fn record_order_http(&self, _request: u64, _marks: [std::time::Instant; 4]) {}
     async fn login(&self, request: &LoginRequest) -> Result<LoginResponse, ApiError>;
     async fn logout(&self, token: &str) -> Result<(), ApiError>;
     async fn authenticate(&self, token: &str) -> Result<Session, ApiError>;

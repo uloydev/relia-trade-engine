@@ -130,6 +130,8 @@ Lives in `web/`; later surfaces in `docs/29`.
 
 ## Phase E — Deferred programs (own roadmaps, not bits)
 
+**Blocked on Phase D release gates.** See [sustained durable-fill gate](.kilo/plans/1797474698678-sustained-10k-phase-d-gate.md) and [measurement results](bench/HARDWARE.md).
+
 A-Book/FIX routing (Epic 4) · multi-tenant (Epic 9) · copy/MAM (Epic 10) · payments/subscriptions
 (Epic 11) · full 5-API suite (Epic 12) · VPS/backtest (Epic 14). Each needs its own design review.
 
@@ -170,3 +172,15 @@ missed the earlier 5 ms target and does not establish a production SLO.
 Deployment limits: keep Raft peer sockets private; HTTP sessions are node-local; hedge ticket
 operations use engine commands; audit is locally tamper-evident, not WORM; SQL spool delivery
 uses a separate ordered importer. Phase E programs remain separate design tracks.
+
+Phase D release remains blocked. Local checks pass for six durable execution/restart fixtures,
+protective FIFO/OCO, and workspace CI. The 20-second single-voter control verified 202,000 fills
+at 10,096.98/s including drain (4.519 ms p99), but neither the dedicated three-voter gate nor the
+dedicated HTTP gate has run. Fan-out, under-load failover, and clean restore still need their
+separate drills. See the individual [gate statuses](bench/HARDWARE.md#phase-d-release-decision).
+
+The native HTTP S5 run is distinct from that in-process control. In 20 seconds all 200,000
+fresh requests reached the single voter, but only 148,330 filled. The other 51,670 were committed
+rejections (`SYMBOL_STALE` in server counters); all acknowledged fills reconciled to audit and
+recovered state. Track quote freshness across the 5.166-second gap in successful fill replies
+before treating this path as sustained 10k capacity. Dedicated sign-off remains blocked.

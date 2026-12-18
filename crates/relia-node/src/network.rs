@@ -5,6 +5,7 @@
 //! a small TCP server that dispatches openraft RPCs to its local `Raft` handle.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,11 +17,15 @@ use openraft::raft::{
     VoteRequest, VoteResponse,
 };
 use openraft::{BasicNode, Raft};
+use relia_store::diagnostics::{Stage, Timer};
 use relia_store::ReliaRaftConfig;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+
+#[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+pub mod recovery;
 
 const MAX_RPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
@@ -53,9 +58,15 @@ async fn write_frame<T: Serialize>(stream: &mut TcpStream, value: &T) -> std::io
 }
 
 async fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -> std::io::Result<T> {
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let len = u32::from_le_bytes(len_buf) as usize;
+    let len = stream.read_u32_le().await?;
+    read_frame_body(stream, len).await
+}
+
+async fn read_frame_body<T: for<'de> Deserialize<'de>>(
+    stream: &mut TcpStream,
+    len: u32,
+) -> std::io::Result<T> {
+    let len = len as usize;
     if len > MAX_RPC_FRAME_BYTES {
         return Err(std::io::Error::other("rpc frame too large"));
     }
@@ -76,23 +87,36 @@ async fn handle_request(raft: &Raft<ReliaRaftConfig>, request: RpcRequest) -> Rp
     }
 }
 
-async fn handle_connection(mut stream: TcpStream, raft: Raft<ReliaRaftConfig>) {
-    let request: Result<RpcRequest, _> = tokio::time::timeout(RPC_TIMEOUT, read_frame(&mut stream))
-        .await
-        .unwrap_or_else(|_| Err(std::io::Error::other("rpc read timeout")));
-    let Ok(request) = request else {
-        return;
-    };
+async fn serve_frame(
+    mut stream: TcpStream,
+    len: u32,
+    raft: Raft<ReliaRaftConfig>,
+) -> std::io::Result<()> {
+    let request = read_frame_body(&mut stream, len).await?;
     let response = handle_request(&raft, request).await;
-    let _ = tokio::time::timeout(RPC_TIMEOUT, write_frame(&mut stream, &response)).await;
+    write_frame(&mut stream, &response).await
 }
 
 /// Serve Raft RPCs on an already-bound listener until shutdown is signalled.
 pub async fn serve_raft_rpc(
     listener: TcpListener,
     raft: Raft<ReliaRaftConfig>,
-    mut shutdown: oneshot::Receiver<()>,
+    shutdown: oneshot::Receiver<()>,
 ) {
+    serve_connections(listener, shutdown, move |stream, len| {
+        serve_frame(stream, len, raft.clone())
+    })
+    .await;
+}
+
+async fn serve_connections<F, Fut>(
+    listener: TcpListener,
+    mut shutdown: oneshot::Receiver<()>,
+    handle: F,
+) where
+    F: Fn(TcpStream, u32) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = std::io::Result<()>> + Send,
+{
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -101,9 +125,13 @@ pub async fn serve_raft_rpc(
             accepted = listener.accept(), if connections.len() < 32 => {
                 match accepted {
                     Ok((stream, _)) => {
-                        let raft = raft.clone();
+                        let handle = handle.clone();
                         connections.spawn(async move {
-                            let _ = tokio::time::timeout(RPC_TIMEOUT, handle_connection(stream, raft)).await;
+                            let mut stream = stream;
+                            let _ = tokio::time::timeout(RPC_TIMEOUT, async move {
+                                let len = stream.read_u32_le().await?;
+                                handle(stream, len).await
+                            }).await;
                         });
                     }
                     Err(err) => {
@@ -114,6 +142,7 @@ pub async fn serve_raft_rpc(
             }
         }
     }
+    connections.shutdown().await;
 }
 
 /// TCP-backed Raft network factory.
@@ -174,7 +203,21 @@ impl TcpRaftNetwork {
         }
         let addr = self.addr.clone();
         let fut = async move {
-            let mut stream = TcpStream::connect(&addr).await?;
+            // Heartbeats have no data entry to correlate with a writer batch.
+            let batch = match &request {
+                RpcRequest::AppendEntries(rpc) => rpc
+                    .entries
+                    .last()
+                    .map(|entry| (entry.log_id, rpc.entries.len())),
+                _ => None,
+            };
+            let mut stream = {
+                let _scope =
+                    batch.map(|(id, count)| Timer::scope(Stage::RaftConnect, Some(id), count));
+                TcpStream::connect(&addr).await?
+            };
+            let _scope =
+                batch.map(|(id, count)| Timer::scope(Stage::RaftAppendRpc, Some(id), count));
             write_frame(&mut stream, &request).await?;
             read_frame::<RpcResponse>(&mut stream).await
         };

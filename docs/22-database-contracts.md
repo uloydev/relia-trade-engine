@@ -4,7 +4,7 @@ Two stores, two contracts, one rule: **the engine never writes SQL**.
 
 | Store | Role | Authority |
 | --- | --- | --- |
-| Raft WAL + snapshots | command log, engine state | **authoritative** |
+| Raft WAL + snapshots | command log, engine state | validated snapshot + **committed** prefix; not the physical log tip |
 | Audit journal | hash-chained event record | derived, tamper-evident |
 | PostgreSQL | control plane + read projections | **derived / rebuildable** |
 
@@ -425,6 +425,9 @@ The gateway sets `relia.tenant_id` per transaction. Engine tables are shard-loca
 
 ### 3.1 WAL file and frame
 
+`wal.log` and `wal.meta` below describe the shipped strict layout. The segmented candidate
+in §3.1.3 is a separate format; it does not reinterpret these files.
+
 File header (16 bytes), little-endian:
 
 | Offset | Size | Field |
@@ -493,6 +496,94 @@ next slot/sequence after the first read; `load()` refreshes the cache. Duplicate
 WAL appends use `pwrite` at the tracked offset, reuse an encode scratch buffer, and best-effort
 preallocate extents with Linux `fallocate(FALLOC_FL_KEEP_SIZE)`; every append still ends with
 `sync_all`.
+
+#### 3.1.3 Segmented WAL candidate
+
+These are requirements, not a shipped file format or selector. Initialization requires an
+explicit opt-in and an empty disposable Linux fixture. Reopen only a recognized candidate
+store of the expected version and shard. Refuse legacy, mixed and unknown layouts without
+writing. The layout must also prevent an unmodified legacy executable from creating a blank
+`wal.log` over it. Test that fence with the actual control binary on a sacrificial copy.
+Rollback means stop, preserve evidence, discard the fixture and recreate it in strict legacy
+mode. Never point the old writer at candidate bytes. Command batches, upcasters and snapshot
+schema stay unchanged.
+
+**Segment chain.** Prepare 64 MiB files by writing zeros in 1 MiB chunks off the append path,
+syncing the file and durably publishing its directory entry. Bound ready and in-progress
+allocations; reserve space for active, ready and pinned files plus snapshots. Identify ready,
+active and sealed generations by durable chain metadata, not filename order. Activation and
+sealing require file and directory barriers; never overwrite an older generation. Each frame
+has a 24-byte little-endian `RLWA` header with version, type, reserved field, epoch, length and
+CRC32C over the header prefix and payload. Check sizes before allocating, rotating or encoding;
+chunk a legal 64 MiB payload with an explicit end-of-record boundary. A partial record cannot
+advance the log tip.
+
+**Writer and commit hints.** One bounded writer owns appends and vote, conflict-truncation,
+purge and hint updates in order. Reserve count and byte capacity before publishing readable
+entries; persist a vote before a dependent entry becomes visible. Complete each append once,
+in order, only after the required syncs, even across rotation. An empty append cannot pass
+pending I/O. `LogFlushed` advances the durable tip, not the known committed prefix.
+
+The segmented strict control must sync each changed commit marker. In the piggyback arm, only
+Raft's known committed prefix can supply a hint. Validate the full `LogId` (term, leader node
+ID, index) against the durable history; reject regression, conflicting identity at the same
+index, or a hint beyond the durable prefix. Coalesce only compatible updates and preserve
+their order across votes, truncation, membership and purge. `None` (no known commit) is an
+explicit update to validate and test, distinct from no pending update; it cannot erase a proven
+prefix. Sync the pending hint with the next eligible operation or flush it on an **absolute
+25 ms deadline from the first dirty hint**. Later updates do not reset this deadline. Count
+idle hint-only flushes separately. Neither the timer nor the persisted hint authorizes an ACK.
+
+**Replay and reclamation.** A readable tip can lead a durable tip, which can include entries
+Raft never committed. On reopen, use the validated snapshot and matching persisted hint as
+local commit evidence, not the last decodable entry. Require a fresh quorum fence and local
+apply before serving, as specified in [the restart procedure](07-persistence-replication.md#61-candidate-restart-prove-the-prefix-before-serving).
+`WalLogStore::pin_snapshot_tail` must pin immutable ranges only through an already committed,
+applied cut; force a hint sync for that cut if needed. `CoreStateMachine` reconstruction must
+stream those ranges without observers. Durably publish the covering snapshot and purge boundary
+before unlinking any redundant, unpinned generation. Retain or checkpoint the last vote, membership
+and log identity, commit hint and purge boundary before deleting their last records.
+
+**Follower snapshot install (fixture identity v3).** The writer flushes any pending hint, then
+syncs an install intent naming the old and new snapshots by full `LogId` and BLAKE3 digest of
+the exact stored body. No other WAL update may pass the intent. The writer publishes the staged
+snapshot, syncs its directory and installs the state, then syncs the resolution before reporting
+success. It keeps a suffix only if the local entry at the installed cut has the same full ID.
+The vote survives. This is a logical purge; physical epoch reclamation is the checkpointed
+protocol below.
+
+On reopen, the verified `snapshot.bin` resolves an unfinished intent. Exact new bytes finish
+the install; exact old bytes (including absence if no old snapshot existed) abort it. Recovery
+resyncs the chosen file, if any, and its directory before syncing the resolution. Neither a
+temporary file nor a matching index alone suffices. Any other image fails closed. The stopped
+verifier makes the same comparison in memory and never writes a resolution on the evidence copy.
+
+**Checkpointed reclamation (fixture identity v3).** A purge persists its record and any changed
+hint before reclamation starts. The writer then seals the active epoch, activates the next
+prepared epoch, and atomically publishes `segments/checkpoint` containing the fixture identity,
+new base epoch, chain seed, exact serialized logical state, and a BLAKE3 digest. That state
+retains the latest vote, purge boundary, known committed prefix and persisted hint, installed
+snapshot stamp, and every retained log entry. Only after the checkpoint file and directory are
+synced does the writer unlink epochs below the new base. A nonzero temp checkpoint is ignored and
+removed on writable recovery, never treated as published. A stale epoch below the base is
+redundant and ignored by stopped inspection, then removed on writable recovery. Missing,
+tampered, misaddressed or over-budget checkpoint data fails closed.
+
+Reclamation is skipped while any immutable snapshot pin exists, so no pinned generation is
+unlinked. The checkpoint file is capped at 256 MiB of state; a larger state leaves the log
+unreclaimed rather than failing the purge. Recovery with a checkpoint initializes logical state
+from it before replaying records from the base epoch; the genesis file remains for fixture
+identity and clean-marker binding.
+
+**Refusal to recover.** Validate shard/version, epoch chain, frame length and CRC, complete
+records, control ordering, full log identities, zero padding and snapshot coverage. A zero
+magic word with later nonzero bytes is not EOF. Ignore only provably unused space or an
+incomplete tail proven safe under the fault model. CRC failure in a sealed segment, a proven
+durable prefix or an ambiguous active tail must fail closed: a torn unacknowledged append
+and later damage to an acknowledged entry can look alike. Preserve the stopped copy and
+restore from a trusted peer rather than trimming by hand. ENOSPC, write/sync/rotation error,
+worker panic or channel loss must stop the **store/node**, revoke readiness, fail pending
+completions and reject new work. Do not continue serving with a dead writer.
 
 ### 3.2 Command envelope (payload of a log frame)
 

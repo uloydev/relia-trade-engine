@@ -3,6 +3,7 @@
 # sampling container CPU and memory. Prints one JSON report with stage curve, resources, and health.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/loadtest-common.sh"
+[[ $LOADTEST_PROFILE == smoke && $PERF_RUNNER == docker ]] || die 'stress resource sampling requires the smoke profile and Docker-managed node'
 STATS_FILE="$(mktemp "${TMPDIR:-/tmp}/relia-stress-stats.XXXXXX")"
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/relia-stress-stages.XXXXXX")"
 SAMPLER_PID=""
@@ -14,8 +15,9 @@ cleanup() {
   stop_load_node
   rm -rf "$STATS_FILE" "$STAGE_DIR"
 }
-trap cleanup EXIT INT TERM
-build_load_binaries
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 start_load_node
 wait_load_node
 (
@@ -116,6 +118,7 @@ report = {
     "hardware": base.get("hardware"),
     "runner": base.get("runner"),
     "cpus": base.get("cpus"),
+    "client_cpus": base.get("client_cpus"),
     "memory_limit_mb": base.get("memory_limit_mb"),
     "git_sha": base.get("git_sha"),
     "k6_image": base.get("k6_image"),

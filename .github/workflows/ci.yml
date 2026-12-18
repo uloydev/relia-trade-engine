@@ -36,6 +36,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace --all-targets
+      - name: Check Linux segmented fixture (no timing or live node selector)
+        run: |
+          cargo clippy --locked -p relia-store -p relia-node --features segmented-fixture --all-targets -- -D warnings
+          cargo test --locked -p relia-store -p relia-node --features segmented-fixture --all-targets -- --test-threads=2
 
   deny:
     name: dependency policy
@@ -53,6 +57,21 @@ jobs:
         with:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
+      - name: Check load runner and k6 gates with controlled inputs
+        run: |
+          bash scripts/test-loadtest-runner.sh
+          python3 loadtests/tests/test_measurement.py -v
+          python3 loadtests/tests/test_http_pairs.py -v
+          python3 -B loadtests/tests/test_production_client.py -v
+          python3 -B scripts/test_qualify_production_client.py -v
+          python3 -B scripts/test_native_sender_gate.py -v
+          python3 -B scripts/test-native-trace.py -v
+          python3 -B scripts/test_single_voter_runs.py -v
+          python3 -B scripts/test_local_fault_drills.py -v
+          K6_OFFLINE_WINDOW_TEST=1 python3 -B scripts/test_quorum_k6_windows.py -v
+          python3 -B scripts/test_quorum_diagnostic.py -v
+          cargo fetch --locked
+          python3 -B loadtests/tests/test_k6_responder.py -v
       - name: Run release perf smoke
         run: ./scripts/perf-smoke.sh > perf-report.json
       - name: Enforce smoke budget and valid JSON

@@ -7,6 +7,7 @@ members = [
     "crates/relia-api",
     "crates/relia-node",
     "crates/relia-testkit",
+    "crates/relia-bench",
 ]
 
 [workspace.package]

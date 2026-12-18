@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use relia_core::state::{Deal, Side};
+use relia_store::diagnostics::{Stage, Timer};
 use relia_types::{AccountId, DealId, Money, OrderId, Price, Qty, SymbolId, Timestamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -492,6 +493,7 @@ impl ComplianceStore {
         state.failed = true;
         self.check_files(state)?;
         if !lines.is_empty() {
+            let _scope = Timer::scope(Stage::AuditFlush, None, 1);
             state.journal.write_all(&lines)?;
             state.journal.sync_all()?;
             atomic_json(&self.dir, HEAD, &cursor.head)?;

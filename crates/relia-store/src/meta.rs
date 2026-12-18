@@ -5,8 +5,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use openraft::LogId;
 use serde::{Deserialize, Serialize};
 
+use crate::diagnostics::{Stage, Timer};
 use crate::error::StoreError;
 
 const META_MAGIC: [u8; 4] = *b"RMET";
@@ -156,6 +158,14 @@ impl MetaStore {
 
     /// Durable metadata write using a dual-slot file, pwrite, and one fsync.
     pub fn store(&self, meta: &PersistedMeta) -> Result<(), StoreError> {
+        self.store_with_context(meta, None)
+    }
+
+    pub(crate) fn store_with_context(
+        &self,
+        meta: &PersistedMeta,
+        committed: Option<LogId<u64>>,
+    ) -> Result<(), StoreError> {
         if let Some(parent) = self.path.parent() {
             seed_dir(parent)?;
         }
@@ -188,6 +198,7 @@ impl MetaStore {
         };
         if let Some(file) = file {
             pwrite_all(&file, (slot_index * META_SLOT_SIZE) as u64, &slot)?;
+            let _sync = Timer::scope(Stage::MetaSlotSync, committed, 1);
             file.sync_all()?;
         } else {
             let mut bytes = vec![0; META_FILE_LEN];
@@ -335,6 +346,37 @@ fn seed_dir(dir: &Path) -> Result<(), StoreError> {
 
 /// Write `bytes` to `path` using a same-directory temp file and rename.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    stage_write(path, bytes)?.publish()
+}
+
+pub(crate) struct StagedWrite {
+    tmp: Option<PathBuf>,
+    path: PathBuf,
+}
+
+impl StagedWrite {
+    pub(crate) fn publish(mut self) -> Result<(), StoreError> {
+        if let Some(tmp) = &self.tmp {
+            fs::rename(tmp, &self.path)?;
+            self.tmp = None;
+        }
+        sync_dir(
+            self.path
+                .parent()
+                .ok_or_else(|| std::io::Error::other("staged path has no parent"))?,
+        )
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if let Some(tmp) = &self.tmp {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+}
+
+pub(crate) fn stage_write(path: &Path, bytes: &[u8]) -> Result<StagedWrite, StoreError> {
     let parent = path
         .parent()
         .ok_or_else(|| StoreError::Io(std::io::Error::other("path has no parent")))?;
@@ -345,14 +387,14 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), StoreError> 
             .and_then(|n| n.to_str())
             .unwrap_or("relia-store")
     ));
-    {
-        let mut file = File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    sync_dir(parent)?;
-    Ok(())
+    let mut file = File::create(&tmp)?;
+    let stage = StagedWrite {
+        tmp: Some(tmp),
+        path: path.to_owned(),
+    };
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(stage)
 }
 
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {

@@ -1,12 +1,13 @@
 use std::error::Error;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::serve::ListenerExt;
 use relia_api::Backend;
 use relia_node::{load_or_create_seed, wal_path, NodeConfig, NodeService, SystemClock};
+use relia_store::diagnostics::{Stage, Timer};
 use tokio::net::TcpListener;
 use tracing::info;
 
@@ -25,7 +26,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let data_dir = std::env::var("RELIA_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(".relia"));
+    relia_node::service::check_node_wal(&data_dir)?;
+    let fixture_mode = relia_node::service::fixture_wal_requested()?;
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--audit-export")) {
+        if fixture_mode {
+            return Err("segmented fixture directory cannot be exported as legacy".into());
+        }
         let store = relia_node::compliance::ComplianceStore::open_existing(
             data_dir.join("compliance"),
             2_555,
@@ -34,9 +40,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
         println!();
         return Ok(());
     }
-    let seed_path = std::env::var("RELIA_SEED_FILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| data_dir.join("demo-seed.json"));
+    let seed_path = match std::env::var("RELIA_SEED_FILE") {
+        Ok(path) => PathBuf::from(path),
+        Err(_) if fixture_mode => {
+            return Err(
+                "segmented fixture mode requires RELIA_SEED_FILE outside RELIA_DATA_DIR".into(),
+            )
+        }
+        Err(_) => data_dir.join("demo-seed.json"),
+    };
+    if fixture_mode && path_is_within(&seed_path, &data_dir) {
+        return Err("segmented fixture seed file must be outside RELIA_DATA_DIR".into());
+    }
     let password_override = std::env::var("RELIA_DEMO_PASSWORD").ok();
     let seed = load_or_create_seed(&seed_path, password_override.as_deref())?;
     let ttl_secs: u64 = std::env::var("RELIA_SESSION_TTL_SECONDS")
@@ -93,21 +108,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let service = NodeService::open(config, seed, Arc::new(SystemClock)).await?;
 
-    let ticker_service = service.clone();
-    let ticker = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(1000));
-        loop {
-            interval.tick().await;
-            if ticker_service.leader() == Some(ticker_service.node_id()) {
-                if let Err(err) = ticker_service.tick_quotes(false).await {
-                    tracing::warn!(error = %err.message, "quote tick failed");
-                }
-            }
-            if let Err(err) = ticker_service.maybe_snapshot().await {
-                tracing::warn!(error = %err.message, "periodic snapshot failed");
-            }
-        }
-    });
+    let quote_ticker = relia_node::service::spawn_quote_ticker(service.clone());
+    let snapshot_worker = relia_node::service::spawn_snapshot_worker(service.clone());
 
     let audit_service = service.clone();
     let audit_worker = tokio::spawn(async move {
@@ -133,6 +135,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 interval.tick().await;
                 let (service, spool) = (export_service.clone(), spool.clone());
                 let result = tokio::task::spawn_blocking(move || {
+                    let _scope = Timer::scope(Stage::Export, None, 1);
                     let mut sink = relia_node::export::FileSqlSink::open(spool)?;
                     service
                         .export_projections(&mut sink)
@@ -189,35 +192,88 @@ async fn main() -> Result<(), Box<dyn Error>> {
         tls = tls.is_some(),
         "relia node listening"
     );
+    let mut failure_signal = service.failure_signal();
+    let storage_failure = Arc::new(Mutex::new(None::<String>));
+    let failure_seen = storage_failure.clone();
+    let shutdown = async move {
+        if let Some(mut rx) = failure_signal.take() {
+            tokio::select! {
+                _ = shutdown_signal() => {}
+                message = wait_storage_failure(&mut rx) => {
+                    if let Ok(mut guard) = failure_seen.lock() {
+                        *guard = Some(message);
+                    }
+                }
+            }
+        } else {
+            shutdown_signal().await;
+        }
+    };
     if let Some(tls_config) = tls {
         axum::serve(
             relia_node::tls::TlsListener::new(listener, tls_config).tap_io(|_| {}),
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown)
         .await?;
     } else {
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown)
         .await?;
     }
-    ticker.abort();
+    quote_ticker.abort();
+    snapshot_worker.abort();
     audit_worker.abort();
     if let Some(worker) = export_worker {
         worker.abort();
         let _ = worker.await;
     }
-    let _ = ticker.await;
+    let _ = quote_ticker.await;
+    let _ = snapshot_worker.await;
     let _ = audit_worker.await;
+    if let Some(message) = storage_failure
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+    {
+        service.shutdown_unclean().await;
+        return Err(std::io::Error::other(format!("WAL unavailable: {message}")).into());
+    }
     if let Err(err) = service.trigger_snapshot().await {
         tracing::warn!(error = %err.message, "shutdown snapshot failed");
     }
-    service.shutdown().await;
+    service.shutdown_checked().await?;
     service.sync_committed_audit().await?;
     Ok(())
+}
+
+async fn wait_storage_failure(
+    receiver: &mut tokio::sync::watch::Receiver<Option<String>>,
+) -> String {
+    loop {
+        if let Some(message) = receiver.borrow().clone() {
+            return message;
+        }
+        if receiver.changed().await.is_err() {
+            return "storage worker channel closed".into();
+        }
+    }
+}
+
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    let absolute = |value: &Path| {
+        if value.is_absolute() {
+            value.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(value))
+                .unwrap_or_else(|_| value.to_path_buf())
+        }
+    };
+    absolute(path).starts_with(absolute(root))
 }
 
 async fn shutdown_signal() {

@@ -8,6 +8,16 @@ pub mod edge;
 pub mod error;
 pub mod model;
 
+#[cfg(feature = "fresh-trace")]
+tokio::task_local! {
+    /// Ephemeral local HTTP capture identifier. Never part of a Raft command or wire response.
+    pub static ORDER_TRACE_ID: u64;
+}
+
+#[cfg(feature = "fresh-trace")]
+#[derive(Clone, Copy)]
+struct ParsedOrder(std::time::Instant, std::time::Instant);
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -252,14 +262,23 @@ async fn place_order(
     State(backend): State<Arc<dyn Backend>>,
     headers: HeaderMap,
     Json(request): Json<PlaceOrderRequest>,
-) -> Result<Json<OrderResult>, (StatusCode, Json<ErrorEnvelope>)> {
+) -> Result<Response, (StatusCode, Json<ErrorEnvelope>)> {
+    #[cfg(feature = "fresh-trace")]
+    let parsed = ORDER_TRACE_ID.try_with(|_| std::time::Instant::now()).ok();
     let session = session_of(&backend, &headers).await.map_err(map_err)?;
     let key = idempotency_key(&headers).map_err(map_err)?;
-    backend
+    let order = backend
         .place_order(&session, request, &key)
         .await
-        .map(Json)
-        .map_err(map_err)
+        .map_err(map_err)?;
+    #[cfg(feature = "fresh-trace")]
+    if let Some(parsed) = parsed {
+        let marks = ParsedOrder(parsed, std::time::Instant::now());
+        let mut response = Json(order).into_response();
+        response.extensions_mut().insert(marks);
+        return Ok(response);
+    }
+    Ok(Json(order).into_response())
 }
 
 async fn modify_order(

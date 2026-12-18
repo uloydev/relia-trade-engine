@@ -9,16 +9,23 @@ description = "WAL, snapshots, and openraft storage adapters"
 [lints]
 workspace = true
 
+[features]
+fresh-trace = ["dep:serde_json"]
+segmented-fixture = []
+
 [dependencies]
 relia-types = { version = "0.1.0", path = "../relia-types" }
 relia-core = { version = "0.1.0", path = "../relia-core" }
 blake3 = "1"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", optional = true }
 postcard = { version = "1.2", features = ["use-std"] }
 crc32c = "0.6"
 openraft = { version = "0.9", features = ["serde", "storage-v2"] }
 thiserror = "2.0"
+tracing = "0.1"
 rustix = { version = "1.1", features = ["fs"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 proptest = "1"

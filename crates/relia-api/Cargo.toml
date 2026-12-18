@@ -9,12 +9,16 @@ description = "HTTP/JSON adapters over the engine core"
 [lints]
 workspace = true
 
+[features]
+fresh-trace = ["dep:tokio"]
+
 [dependencies]
 relia-types = { version = "0.1.0", path = "../relia-types" }
 async-trait = "0.1"
 axum = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tokio = { version = "1", features = ["rt"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

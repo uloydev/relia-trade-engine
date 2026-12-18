@@ -277,6 +277,11 @@ pub(crate) async fn edge_middleware(
     request: Request,
     next: Next,
 ) -> Response {
+    #[cfg(feature = "fresh-trace")]
+    let arrival = (runtime.backend.tracing_fresh_orders()
+        && request.method() == axum::http::Method::POST
+        && request.uri().path() == "/v1/orders")
+        .then(Instant::now);
     let path = request.extensions().get::<MatchedPath>().cloned();
     let route = metric_route(path.as_ref());
     runtime.http_requests_total.fetch_add(1, Ordering::Relaxed);
@@ -296,11 +301,33 @@ pub(crate) async fn edge_middleware(
         return (status, json).into_response();
     }
     let started = Instant::now();
+    #[cfg(feature = "fresh-trace")]
+    let request_id = arrival.map(|_| {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    });
+    #[cfg(feature = "fresh-trace")]
+    let response = if let Some(id) = request_id {
+        crate::ORDER_TRACE_ID.scope(id, next.run(request)).await
+    } else {
+        next.run(request).await
+    };
+    #[cfg(not(feature = "fresh-trace"))]
     let response = next.run(request).await;
     let micros = started.elapsed().as_micros() as u64;
     runtime
         .backend
         .record_http_request(route, response.status().as_u16(), micros);
+    #[cfg(feature = "fresh-trace")]
+    if let (Some(id), Some(arrival), Some(marks)) = (
+        request_id,
+        arrival,
+        response.extensions().get::<crate::ParsedOrder>(),
+    ) {
+        runtime
+            .backend
+            .record_order_http(id, [arrival, marks.0, marks.1, Instant::now()]);
+    }
     response
 }
 

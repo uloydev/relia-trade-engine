@@ -16,6 +16,8 @@ pub struct NodeMetrics {
     pub quote_ticks: AtomicU64,
     pub auth_failures: AtomicU64,
     pub stopouts: AtomicU64,
+    #[cfg(test)]
+    pub(crate) margin_calls: AtomicU64,
     pub nbp_writeoffs: AtomicU64,
     pub wal_entries: AtomicU64,
     pub last_seq: AtomicU64,
@@ -357,6 +359,10 @@ impl ApplyObserver for NodeMetrics {
         }
         for event in events {
             match &event.payload {
+                #[cfg(test)]
+                EventPayload::MarginCallTriggered { .. } => {
+                    self.margin_calls.fetch_add(1, Ordering::Relaxed);
+                }
                 EventPayload::StopOutExecuted { .. } => {
                     self.stopouts.fetch_add(1, Ordering::Relaxed);
                 }

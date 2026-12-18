@@ -4,9 +4,12 @@
 //! `docs/22-database-contracts.md` section 3.
 
 mod core_state;
+pub mod diagnostics;
 mod error;
 mod meta;
 mod raft;
+#[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+mod segmented;
 mod snapshot;
 mod wal;
 
@@ -19,6 +22,8 @@ pub use meta::{MetaStore, PersistedMeta};
 pub use raft::{
     AppliedState, ReliaRaftConfig, ReliaStateMachine, WalLogStore, SINGLE_VOTER_NODE_ID,
 };
+#[cfg(all(feature = "segmented-fixture", target_os = "linux"))]
+pub use segmented::{fixture_replay_entry, FixtureProof, SegmentedLogStore, SegmentedMode};
 pub use snapshot::{
     decode_snapshot_bytes, SnapshotManifest, SnapshotRecord, SnapshotStore, SNAPSHOT_VERSION,
 };

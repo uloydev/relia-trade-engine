@@ -2252,6 +2252,35 @@ fn cancel_order_internal(
     true
 }
 
+fn protective_order_ids(
+    state: &State,
+    account_id: AccountId,
+    symbol_id: SymbolId,
+    exclude: Option<OrderId>,
+    eligible: impl Fn(&Order) -> bool,
+) -> Vec<OrderId> {
+    let Some(live) = state.pending_by_symbol.get(&symbol_id) else {
+        return Vec::new();
+    };
+    let select = |order: &Order| {
+        (order.account_id == account_id
+            && order.symbol_id == symbol_id
+            && order.parent_order_id.is_some()
+            && Some(order.id) != exclude
+            && eligible(order))
+        .then_some(order.id)
+    };
+    // For dense buckets a sequential walk beats a tree lookup per live ID. Both visit IDs in order.
+    if live.len() > state.orders.len() / 4 {
+        state.orders.values().filter_map(select).collect()
+    } else {
+        live.iter()
+            .filter_map(|id| state.orders.get(id))
+            .filter_map(select)
+            .collect()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cancel_oco_siblings(
     state: &mut State,
@@ -2268,18 +2297,11 @@ fn cancel_oco_siblings(
     let Some(parent) = parent_order_id else {
         return;
     };
-    let sibling_ids: Vec<OrderId> = state
-        .orders
-        .values()
-        .filter(|order| {
-            order.id != exclude_order_id
-                && order.account_id == account_id
-                && order.symbol_id == symbol_id
-                && order.parent_order_id == Some(parent)
-                && matches!(order.state, OrderState::Pending | OrderState::Active)
-        })
-        .map(|order| order.id)
-        .collect();
+    let sibling_ids =
+        protective_order_ids(state, account_id, symbol_id, Some(exclude_order_id), |o| {
+            o.parent_order_id == Some(parent)
+                && matches!(o.state, OrderState::Pending | OrderState::Active)
+        });
     for sibling_id in sibling_ids {
         cancel_order_internal(state, sibling_id, reason, ts, term, causation_id, events);
     }
@@ -2297,18 +2319,9 @@ fn cancel_all_protective(
     causation_id: &str,
     events: &mut Vec<EventEnvelope>,
 ) {
-    let ids: Vec<OrderId> = state
-        .orders
-        .values()
-        .filter(|order| {
-            order.account_id == account_id
-                && order.symbol_id == symbol_id
-                && order.parent_order_id.is_some()
-                && order.state == OrderState::Active
-                && Some(order.id) != exclude_order_id
-        })
-        .map(|order| order.id)
-        .collect();
+    let ids = protective_order_ids(state, account_id, symbol_id, exclude_order_id, |o| {
+        o.state == OrderState::Active
+    });
     for id in ids {
         cancel_order_internal(state, id, reason, ts, term, causation_id, events);
     }
@@ -2456,32 +2469,15 @@ fn sync_existing_protective(
     causation_id: &str,
     events: &mut Vec<EventEnvelope>,
 ) {
-    let active_orders: Vec<Order> = state
-        .orders
-        .values()
-        .filter(|order| {
-            order.account_id == account_id
-                && order.symbol_id == symbol_id
-                && order.parent_order_id.is_some()
-                && order.state == OrderState::Active
-                && Some(order.id) != exclude_order_id
-        })
-        .cloned()
-        .collect();
+    let active_orders = protective_order_ids(state, account_id, symbol_id, exclude_order_id, |o| {
+        o.state == OrderState::Active
+    });
     if active_orders.is_empty() {
         return;
     }
     let Some(position) = position.filter(|pos| !pos.qty.is_zero()) else {
-        for order in active_orders {
-            cancel_order_internal(
-                state,
-                order.id,
-                "position_closed",
-                ts,
-                term,
-                causation_id,
-                events,
-            );
+        for id in active_orders {
+            cancel_order_internal(state, id, "position_closed", ts, term, causation_id, events);
         }
         return;
     };
@@ -2496,11 +2492,14 @@ fn sync_existing_protective(
     } else {
         Side::Buy
     };
-    for order in active_orders {
+    for id in active_orders {
+        let Some(order) = state.orders.get(&id) else {
+            continue;
+        };
         if order.side != expected_side {
             cancel_order_internal(
                 state,
-                order.id,
+                id,
                 "position_flipped",
                 ts,
                 term,
@@ -2510,11 +2509,11 @@ fn sync_existing_protective(
             continue;
         }
         if order.qty != target_qty {
-            if let Some(stored) = state.orders.get_mut(&order.id) {
+            if let Some(stored) = state.orders.get_mut(&id) {
                 stored.qty = target_qty;
                 stored.updated_ts_micros = Some(ts);
             }
-            if let Some(updated) = state.orders.get(&order.id).cloned() {
+            if let Some(updated) = state.orders.get(&id).cloned() {
                 events.push(emit(
                     state,
                     term,
