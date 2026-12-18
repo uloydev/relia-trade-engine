@@ -670,6 +670,14 @@ max 13.766 ms, longest reply gap 9.147 ms. Remaining >10 ms bursts were small la
 (1.7 s, 10.2-10.3 s, 17.2 s), not connection startup. Artifacts:
 `/tmp/kilo/relia-s5-opt-Je3SPj/s5-full/`.
 
+**Snapshot encoding follow-up.** `encode_cut` now serializes the snapshot body and hashes the
+state slice from that same postcard pass instead of serializing the full state twice. A warmed S5
+run at node `83e4d1e0…` had 200,000 valid fills, zero errors/drops/rejects, p50 2.546 ms, p99
+6.432 ms, p99.9 10.642 ms, max 14.674 ms. Tail was comparable within host variance; p50 improved
+and snapshot encode work was reduced. Artifacts: `/tmp/kilo/relia-s5-enc-DsvITG/s5-full/`.
+A lower-priority snapshot-thread experiment was tested and reverted: p99 was 5.932 ms but p99.9
+and max worsened to 13.367/18.797 ms.
+
 S5 has zero rejects/drops and p99 is below 10 ms locally; dedicated three-host acceptance is
 still required.
 

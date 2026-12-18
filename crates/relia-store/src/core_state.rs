@@ -1028,6 +1028,17 @@ fn encode_snapshot(data: &CoreStateData) -> Result<Vec<u8>, StoreError> {
         .map_err(|err| StoreError::Serialization(format!("snapshot encode: {err}")))
 }
 
+fn encode_snapshot_with_hash(data: &CoreStateData) -> Result<(Vec<u8>, String), StoreError> {
+    let codec = |err: postcard::Error| StoreError::Serialization(format!("snapshot encode: {err}"));
+    let mut body = Vec::new();
+    postcard::to_io(&data.last_applied, &mut body).map_err(codec)?;
+    postcard::to_io(&data.last_membership, &mut body).map_err(codec)?;
+    let state_start = body.len();
+    postcard::to_io(&data.state, &mut body).map_err(codec)?;
+    let hash = format!("blake3:{}", blake3::hash(&body[state_start..]).to_hex());
+    Ok((body, hash))
+}
+
 pub(crate) fn covers_snapshot(last: Option<LogId<u64>>, requested: LogId<u64>) -> bool {
     last.is_some_and(|id| id.index > requested.index || id == requested)
 }
@@ -1217,7 +1228,17 @@ impl Snapshots {
     }
 }
 
+#[cfg(test)]
 fn snapshot_manifest(shard_id: u32, data: &CoreStateData) -> Result<SnapshotManifest, StoreError> {
+    let hash = state_hash(&data.state)?;
+    snapshot_manifest_with_hash(shard_id, data, hash)
+}
+
+fn snapshot_manifest_with_hash(
+    shard_id: u32,
+    data: &CoreStateData,
+    state_hash: String,
+) -> Result<SnapshotManifest, StoreError> {
     let last_index = data.last_applied.map(|l| l.index).unwrap_or(0);
     let last_term = data.last_applied.map(|l| l.leader_id.term).unwrap_or(0);
     let mut manifest = SnapshotManifest::new(
@@ -1226,7 +1247,7 @@ fn snapshot_manifest(shard_id: u32, data: &CoreStateData) -> Result<SnapshotMani
         data.state.last_seq.get(),
         last_index,
         last_term,
-        state_hash(&data.state)?,
+        state_hash,
         0,
         "none",
     );
@@ -1594,9 +1615,9 @@ impl CoreStateMachine {
 
     fn encode_cut(&self, data: &CoreStateData) -> Result<EncodedCut, StoreError> {
         let encode = Timer::start();
-        let body = encode_snapshot(data)?;
+        let (body, hash) = encode_snapshot_with_hash(data)?;
         let meta = snapshot_meta(data);
-        let manifest = snapshot_manifest(self.shard_id, data)?;
+        let manifest = snapshot_manifest_with_hash(self.shard_id, data, hash)?;
         encode.finish(Stage::SnapshotEncode, meta.last_log_id, 1);
         Ok((body, meta, manifest))
     }
